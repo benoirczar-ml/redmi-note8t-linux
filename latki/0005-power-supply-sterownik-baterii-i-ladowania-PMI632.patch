@@ -1,0 +1,585 @@
+From 25a87ec0e78645d4aacd0feddfe2e600b8dac628 Mon Sep 17 00:00:00 2001
+From: benoirczar-ml <266089682+benoirczar-ml@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 18:37:13 +0100
+Subject: [PATCH 05/31] power: supply: sterownik baterii i ladowania PMI632
+
+---
+ drivers/power/supply/Kconfig               |   7 +
+ drivers/power/supply/Makefile              |   1 +
+ drivers/power/supply/qcom_pmi632_battery.c | 534 +++++++++++++++++++++
+ 3 files changed, 542 insertions(+)
+ create mode 100644 drivers/power/supply/qcom_pmi632_battery.c
+
+diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
+index ee7dc5f26..a63c5f189 100644
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -1173,6 +1173,13 @@ config BATTERY_CHARGER_SURFACE_RT
+ 	  This driver can also be built as a module. If so, the module
+ 	  will be called surface-rt-ec.
+ 
++config BATTERY_QCOM_PMI632
++	tristate "Qualcomm PMI632 battery and charger"
++	depends on MFD_SPMI_PMIC && IIO && OF
++	help
++	  Battery state, temperature and charge limits on the Qualcomm
++	  PMI632 PMIC (SMB5 charger and QG gauge).
++
+ config CHARGER_QCOM_SMB2
+ 	tristate "Qualcomm PMI8998 PMIC charger driver"
+ 	depends on MFD_SPMI_PMIC
+diff --git a/drivers/power/supply/Makefile b/drivers/power/supply/Makefile
+index f3c0d1006..6dbb8a8b6 100644
+--- a/drivers/power/supply/Makefile
++++ b/drivers/power/supply/Makefile
+@@ -131,6 +131,7 @@ obj-$(CONFIG_BATTERY_SURFACE)	+= surface_battery.o
+ obj-$(CONFIG_CHARGER_SURFACE)	+= surface_charger.o
+ obj-$(CONFIG_BATTERY_CHARGER_SURFACE_RT) += surface-rt-ec.o
+ obj-$(CONFIG_BATTERY_UG3105)	+= ug3105_battery.o
++obj-$(CONFIG_BATTERY_QCOM_PMI632)	+= qcom_pmi632_battery.o
+ obj-$(CONFIG_CHARGER_QCOM_SMB2)	+= qcom_smbx.o
+ obj-$(CONFIG_FUEL_GAUGE_MM8013)	+= mm8013.o
+ obj-$(CONFIG_MACSMC_POWER)	+= macsmc-power.o
+diff --git a/drivers/power/supply/qcom_pmi632_battery.c b/drivers/power/supply/qcom_pmi632_battery.c
+new file mode 100644
+index 000000000..d6dc4c53f
+--- /dev/null
++++ b/drivers/power/supply/qcom_pmi632_battery.c
+@@ -0,0 +1,534 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Qualcomm PMI632 battery: SMB5 charger state/limits + QG gauge readings.
++ *
++ * The charger state machine, JEITA temperature limits and termination run in
++ * hardware. This driver only reports state and lowers the limits on request.
++ */
++#include <linux/bitops.h>
++#include <linux/bits.h>
++#include <linux/devm-helpers.h>
++#include <linux/iio/consumer.h>
++#include <linux/math64.h>
++#include <linux/minmax.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/power_supply.h>
++#include <linux/regmap.h>
++#include <linux/workqueue.h>
++
++/* SMB5, offsets from the charger base */
++#define CHGR_STATUS_1			0x006
++#define  CHGR_STATE_MASK		GENMASK(2, 0)
++#define CHGR_STATUS_2			0x007
++#define  CHGR_BAT_OV			BIT(1)
++#define CHGR_STATUS_7			0x00d
++#define  CHGR_HOT_SOFT			BIT(5)
++#define  CHGR_COLD_SOFT			BIT(4)
++#define  CHGR_TOO_HOT			BIT(3)
++#define  CHGR_TOO_COLD			BIT(2)
++#define CHGR_ENABLE_CMD			0x042
++#define  CHGR_ENABLE			BIT(0)
++#define CHGR_FCC_CFG			0x061	/* 50 mA/LSB */
++#define CHGR_FV_CFG			0x070	/* 3.6 V + 10 mV/LSB */
++#define DCDC_ICL_STATUS			0x107	/* 50 mA/LSB */
++#define DCDC_POWER_PATH			0x10b
++#define  POWER_PATH_USB_SUSPENDED	BIT(6)
++#define  POWER_PATH_USE_USBIN		BIT(4)
++#define  POWER_PATH_VALID_INPUT		BIT(0)
++#define USBIN_CMD_IL			0x340
++#define  USBIN_SUSPEND			BIT(0)
++
++enum { INHIBIT, TRICKLE, PRECHARGE, FULLON, TAPER, TERMINATE, PAUSE, DISABLE };
++
++/* QG, offsets from the gauge base */
++#define QG_SUBTYPE			0x05
++#define  QG_ADC_IBAT_5A			0x03
++#define QG_STATUS1			0x08
++#define  QG_BATTERY_PRESENT		BIT(0)
++#define QG_DATA_CTL2			0x42
++#define  QG_BURST_AVG_HOLD		BIT(0)
++#define QG_LAST_ADC_V			0xc0
++#define QG_LAST_BURST_AVG_I		0xc6
++
++#define FCC_STEP_UA			50000
++#define FCC_DEFAULT_UA			1000000
++#define FV_BASE_UV			3600000
++#define FV_STEP_UV			10000
++#define FV_MIN_UV			3900000
++#define POLL_MS				10000
++
++struct pmi632_bat {
++	struct device *dev;
++	struct regmap *regmap;
++	struct mutex lock;	/* gauge hold/read/release */
++	u32 chg, qg;
++	s32 i_lsb_na;
++	struct iio_channel *therm, *usb_v;
++	struct power_supply *bat, *usb;
++	struct power_supply_battery_info *info;
++	struct delayed_work poll;
++	int last_status, last_online, last_health;
++};
++
++static int bat_voltage(struct pmi632_bat *b, int *uv)
++{
++	__le16 raw;
++	int ret = regmap_bulk_read(b->regmap, b->qg + QG_LAST_ADC_V, &raw, 2);
++
++	if (!ret)
++		*uv = div_u64(194637ULL * le16_to_cpu(raw), 1000);
++	return ret;
++}
++
++/* Positive while charging; the hardware counts discharge as positive. */
++static int bat_current(struct pmi632_bat *b, int *ua)
++{
++	__le16 raw;
++	int ret;
++
++	mutex_lock(&b->lock);
++	ret = regmap_set_bits(b->regmap, b->qg + QG_DATA_CTL2, QG_BURST_AVG_HOLD);
++	if (!ret)
++		ret = regmap_bulk_read(b->regmap, b->qg + QG_LAST_BURST_AVG_I, &raw, 2);
++	regmap_clear_bits(b->regmap, b->qg + QG_DATA_CTL2, QG_BURST_AVG_HOLD);
++	mutex_unlock(&b->lock);
++	if (!ret)
++		*ua = -(int)div_s64((s64)(s16)le16_to_cpu(raw) * b->i_lsb_na, 1000);
++	return ret;
++}
++
++static int bat_temp(struct pmi632_bat *b, int *decic)
++{
++	int mc, ret = iio_read_channel_processed(b->therm, &mc);
++
++	if (ret < 0)
++		return ret;
++	*decic = mc / 100;
++	return 0;
++}
++
++static int bat_capacity(struct pmi632_bat *b, int *pct)
++{
++	int uv, ua, t, ret, r = b->info->factory_internal_resistance_uohm;
++
++	ret = bat_voltage(b, &uv);
++	if (!ret)
++		ret = bat_current(b, &ua);
++	if (!ret)
++		ret = bat_temp(b, &t);
++	if (ret)
++		return ret;
++	if (r > 0)
++		uv -= (int)div_s64((s64)ua * r, 1000000);
++	ret = power_supply_batinfo_ocv2cap(b->info, uv, t / 10);
++	if (ret < 0)
++		return ret;
++	*pct = clamp(ret, 0, 100);
++	return 0;
++}
++
++static int usb_online(struct pmi632_bat *b, int *on)
++{
++	unsigned int v;
++	int ret = regmap_read(b->regmap, b->chg + DCDC_POWER_PATH, &v);
++
++	if (!ret)
++		*on = (v & POWER_PATH_USE_USBIN) && (v & POWER_PATH_VALID_INPUT) &&
++		      !(v & POWER_PATH_USB_SUSPENDED);
++	return ret;
++}
++
++static int bat_state(struct pmi632_bat *b, int *status, int *type)
++{
++	unsigned int v;
++	int on, pct, ret;
++
++	ret = usb_online(b, &on);
++	if (!ret)
++		ret = regmap_read(b->regmap, b->chg + CHGR_STATUS_1, &v);
++	if (ret)
++		return ret;
++
++	*type = POWER_SUPPLY_CHARGE_TYPE_NONE;
++	if (!on) {
++		*status = POWER_SUPPLY_STATUS_DISCHARGING;
++		return 0;
++	}
++	switch (v & CHGR_STATE_MASK) {
++	case TRICKLE:
++	case PRECHARGE:
++		*type = POWER_SUPPLY_CHARGE_TYPE_TRICKLE;
++		*status = POWER_SUPPLY_STATUS_CHARGING;
++		break;
++	case FULLON:
++		*type = POWER_SUPPLY_CHARGE_TYPE_FAST;
++		*status = POWER_SUPPLY_STATUS_CHARGING;
++		break;
++	case TAPER:
++		*type = POWER_SUPPLY_CHARGE_TYPE_STANDARD;
++		*status = POWER_SUPPLY_STATUS_CHARGING;
++		break;
++	case INHIBIT:
++	case TERMINATE:
++		/* done at the current float voltage, maybe a lowered one */
++		*status = !bat_capacity(b, &pct) && pct < 95 ?
++			  POWER_SUPPLY_STATUS_NOT_CHARGING :
++			  POWER_SUPPLY_STATUS_FULL;
++		break;
++	default:
++		*status = POWER_SUPPLY_STATUS_NOT_CHARGING;
++	}
++	return 0;
++}
++
++static int bat_health(struct pmi632_bat *b, int *health)
++{
++	unsigned int t, e;
++	int ret = regmap_read(b->regmap, b->chg + CHGR_STATUS_7, &t);
++
++	if (!ret)
++		ret = regmap_read(b->regmap, b->chg + CHGR_STATUS_2, &e);
++	if (ret)
++		return ret;
++	if (e & CHGR_BAT_OV)
++		*health = POWER_SUPPLY_HEALTH_OVERVOLTAGE;
++	else if (t & CHGR_TOO_HOT)
++		*health = POWER_SUPPLY_HEALTH_OVERHEAT;
++	else if (t & CHGR_TOO_COLD)
++		*health = POWER_SUPPLY_HEALTH_COLD;
++	else if (t & CHGR_HOT_SOFT)
++		*health = POWER_SUPPLY_HEALTH_WARM;
++	else if (t & CHGR_COLD_SOFT)
++		*health = POWER_SUPPLY_HEALTH_COOL;
++	else
++		*health = POWER_SUPPLY_HEALTH_GOOD;
++	return 0;
++}
++
++static int bat_behaviour(struct pmi632_bat *b, int *val)
++{
++	unsigned int en, il;
++	int ret = regmap_read(b->regmap, b->chg + CHGR_ENABLE_CMD, &en);
++
++	if (!ret)
++		ret = regmap_read(b->regmap, b->chg + USBIN_CMD_IL, &il);
++	if (ret)
++		return ret;
++	*val = (il & USBIN_SUSPEND) ? POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE :
++	       (en & CHGR_ENABLE) ? POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO :
++				    POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE;
++	return 0;
++}
++
++static int bat_set_behaviour(struct pmi632_bat *b, int val)
++{
++	bool charge, suspend;
++	int ret;
++
++	switch (val) {
++	case POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO:
++		charge = true;
++		suspend = false;
++		break;
++	case POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE:
++		charge = false;
++		suspend = false;
++		break;
++	case POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE:
++		charge = false;
++		suspend = true;
++		break;
++	default:
++		return -EINVAL;
++	}
++	ret = regmap_assign_bits(b->regmap, b->chg + USBIN_CMD_IL, USBIN_SUSPEND, suspend);
++	if (!ret)
++		ret = regmap_assign_bits(b->regmap, b->chg + CHGR_ENABLE_CMD, CHGR_ENABLE, charge);
++	return ret;
++}
++
++static int bat_get(struct power_supply *psy, enum power_supply_property psp,
++		   union power_supply_propval *val)
++{
++	struct pmi632_bat *b = power_supply_get_drvdata(psy);
++	unsigned int v;
++	int ret, x;
++
++	if (!b->info)
++		return -EAGAIN;
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_STATUS:
++		return bat_state(b, &val->intval, &x);
++	case POWER_SUPPLY_PROP_CHARGE_TYPE:
++		return bat_state(b, &x, &val->intval);
++	case POWER_SUPPLY_PROP_HEALTH:
++		return bat_health(b, &val->intval);
++	case POWER_SUPPLY_PROP_PRESENT:
++		ret = regmap_read(b->regmap, b->qg + QG_STATUS1, &v);
++		if (!ret)
++			val->intval = !!(v & QG_BATTERY_PRESENT);
++		return ret;
++	case POWER_SUPPLY_PROP_TECHNOLOGY:
++		val->intval = POWER_SUPPLY_TECHNOLOGY_LIPO;
++		return 0;
++	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
++		return bat_voltage(b, &val->intval);
++	case POWER_SUPPLY_PROP_CURRENT_NOW:
++		return bat_current(b, &val->intval);
++	case POWER_SUPPLY_PROP_TEMP:
++		return bat_temp(b, &val->intval);
++	case POWER_SUPPLY_PROP_CAPACITY:
++		return bat_capacity(b, &val->intval);
++	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
++		val->intval = b->info->charge_full_design_uah;
++		return 0;
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
++		ret = regmap_read(b->regmap, b->chg + CHGR_FV_CFG, &v);
++		if (!ret)
++			val->intval = FV_BASE_UV + v * FV_STEP_UV;
++		return ret;
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX:
++		val->intval = b->info->constant_charge_voltage_max_uv;
++		return 0;
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
++		ret = regmap_read(b->regmap, b->chg + CHGR_FCC_CFG, &v);
++		if (!ret)
++			val->intval = v * FCC_STEP_UA;
++		return ret;
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:
++		val->intval = b->info->constant_charge_current_max_ua;
++		return 0;
++	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
++		return bat_behaviour(b, &val->intval);
++	default:
++		return -EINVAL;
++	}
++}
++
++static int bat_set(struct power_supply *psy, enum power_supply_property psp,
++		   const union power_supply_propval *val)
++{
++	struct pmi632_bat *b = power_supply_get_drvdata(psy);
++	int x = val->intval, ret;
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
++		if (x < FV_MIN_UV || x > b->info->constant_charge_voltage_max_uv)
++			return -EINVAL;
++		ret = regmap_write(b->regmap, b->chg + CHGR_FV_CFG,
++				   (x - FV_BASE_UV) / FV_STEP_UV);
++		break;
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
++		if (x < FCC_STEP_UA || x > b->info->constant_charge_current_max_ua)
++			return -EINVAL;
++		ret = regmap_write(b->regmap, b->chg + CHGR_FCC_CFG, x / FCC_STEP_UA);
++		break;
++	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
++		ret = bat_set_behaviour(b, x);
++		break;
++	default:
++		return -EINVAL;
++	}
++	power_supply_changed(psy);
++	return ret;
++}
++
++static int bat_writeable(struct power_supply *psy, enum power_supply_property psp)
++{
++	return psp == POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE ||
++	       psp == POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT ||
++	       psp == POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR;
++}
++
++static const enum power_supply_property bat_props[] = {
++	POWER_SUPPLY_PROP_STATUS,
++	POWER_SUPPLY_PROP_CHARGE_TYPE,
++	POWER_SUPPLY_PROP_HEALTH,
++	POWER_SUPPLY_PROP_PRESENT,
++	POWER_SUPPLY_PROP_TECHNOLOGY,
++	POWER_SUPPLY_PROP_CAPACITY,
++	POWER_SUPPLY_PROP_VOLTAGE_NOW,
++	POWER_SUPPLY_PROP_CURRENT_NOW,
++	POWER_SUPPLY_PROP_TEMP,
++	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
++	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
++	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX,
++	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT,
++	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX,
++	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
++};
++
++static const struct power_supply_desc bat_desc = {
++	.name = "pmi632-battery",
++	.type = POWER_SUPPLY_TYPE_BATTERY,
++	.properties = bat_props,
++	.num_properties = ARRAY_SIZE(bat_props),
++	.charge_behaviours = BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) |
++			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE) |
++			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE),
++	.get_property = bat_get,
++	.set_property = bat_set,
++	.property_is_writeable = bat_writeable,
++	.no_thermal = true,
++};
++
++static int usb_get(struct power_supply *psy, enum power_supply_property psp,
++		   union power_supply_propval *val)
++{
++	struct pmi632_bat *b = power_supply_get_drvdata(psy);
++	unsigned int v;
++	int ret;
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_ONLINE:
++		return usb_online(b, &val->intval);
++	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
++		ret = iio_read_channel_processed(b->usb_v, &val->intval);
++		return ret < 0 ? ret : 0;
++	case POWER_SUPPLY_PROP_CURRENT_MAX:
++		ret = regmap_read(b->regmap, b->chg + DCDC_ICL_STATUS, &v);
++		if (!ret)
++			val->intval = v * FCC_STEP_UA;
++		return ret;
++	default:
++		return -EINVAL;
++	}
++}
++
++static const enum power_supply_property usb_props[] = {
++	POWER_SUPPLY_PROP_ONLINE,
++	POWER_SUPPLY_PROP_VOLTAGE_NOW,
++	POWER_SUPPLY_PROP_CURRENT_MAX,
++};
++
++static const struct power_supply_desc usb_desc = {
++	.name = "pmi632-usb",
++	.type = POWER_SUPPLY_TYPE_USB,
++	.properties = usb_props,
++	.num_properties = ARRAY_SIZE(usb_props),
++	.get_property = usb_get,
++};
++
++static void bat_poll(struct work_struct *work)
++{
++	struct pmi632_bat *b = container_of(work, struct pmi632_bat, poll.work);
++	int status, type, on, health;
++
++	if (!bat_state(b, &status, &type) && !usb_online(b, &on) && !bat_health(b, &health)) {
++		if (health != b->last_health && health != POWER_SUPPLY_HEALTH_GOOD)
++			dev_warn(b->dev, "battery temperature or voltage out of range\n");
++		if (status != b->last_status || health != b->last_health)
++			power_supply_changed(b->bat);
++		if (on != b->last_online)
++			power_supply_changed(b->usb);
++		b->last_status = status;
++		b->last_health = health;
++		b->last_online = on;
++	}
++	schedule_delayed_work(&b->poll, msecs_to_jiffies(POLL_MS));
++}
++
++static int pmi632_bat_probe(struct platform_device *pdev)
++{
++	struct power_supply_config cfg = {}, ucfg = {};
++	struct device *dev = &pdev->dev;
++	struct pmi632_bat *b;
++	unsigned int v;
++	u32 reg[2];
++	int ret;
++
++	b = devm_kzalloc(dev, sizeof(*b), GFP_KERNEL);
++	if (!b)
++		return -ENOMEM;
++	b->dev = dev;
++	b->regmap = dev_get_regmap(dev->parent, NULL);
++	if (!b->regmap)
++		return dev_err_probe(dev, -ENODEV, "no regmap\n");
++	ret = devm_mutex_init(dev, &b->lock);
++	if (ret)
++		return ret;
++	ret = of_property_read_u32_array(dev->of_node, "reg", reg, 2);
++	if (ret)
++		return dev_err_probe(dev, ret, "charger and gauge reg needed\n");
++	b->chg = reg[0];
++	b->qg = reg[1];
++
++	b->therm = devm_iio_channel_get(dev, "bat-therm");
++	if (IS_ERR(b->therm))
++		return dev_err_probe(dev, PTR_ERR(b->therm), "bat-therm\n");
++	b->usb_v = devm_iio_channel_get(dev, "usb-in-v");
++	if (IS_ERR(b->usb_v))
++		return dev_err_probe(dev, PTR_ERR(b->usb_v), "usb-in-v\n");
++
++	ret = regmap_read(b->regmap, b->qg + QG_SUBTYPE, &v);
++	if (ret)
++		return dev_err_probe(dev, ret, "gauge read\n");
++	b->i_lsb_na = v == QG_ADC_IBAT_5A ? 152588 : 305176;
++
++	cfg.drv_data = b;
++	cfg.fwnode = dev_fwnode(dev);
++	b->bat = devm_power_supply_register(dev, &bat_desc, &cfg);
++	if (IS_ERR(b->bat))
++		return dev_err_probe(dev, PTR_ERR(b->bat), "battery register\n");
++
++	/* managed by the power supply core, freed with the device */
++	ret = power_supply_get_battery_info(b->bat, &b->info);
++	if (ret)
++		return dev_err_probe(dev, ret, "monitored-battery\n");
++	if (b->info->constant_charge_voltage_max_uv < FV_MIN_UV ||
++	    b->info->constant_charge_voltage_max_uv > 4400000 ||
++	    b->info->constant_charge_current_max_ua < FCC_STEP_UA ||
++	    b->info->constant_charge_current_max_ua > 3000000)
++		return dev_err_probe(dev, -EINVAL, "implausible battery limits\n");
++
++	/*
++	 * No step charging or fine-grained temperature derating here, so stay
++	 * well below what the vendor kernel uses with both of them.
++	 */
++	ret = regmap_write(b->regmap, b->chg + CHGR_FCC_CFG,
++			   min(FCC_DEFAULT_UA, b->info->constant_charge_current_max_ua) / FCC_STEP_UA);
++	if (!ret)
++		ret = regmap_read(b->regmap, b->chg + CHGR_FV_CFG, &v);
++	if (!ret && FV_BASE_UV + v * FV_STEP_UV > b->info->constant_charge_voltage_max_uv)
++		ret = regmap_write(b->regmap, b->chg + CHGR_FV_CFG,
++				   (b->info->constant_charge_voltage_max_uv - FV_BASE_UV) / FV_STEP_UV);
++	if (!ret)
++		ret = bat_set_behaviour(b, POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO);
++	if (ret)
++		return dev_err_probe(dev, ret, "charger setup\n");
++
++	ucfg.drv_data = b;
++	b->usb = devm_power_supply_register(dev, &usb_desc, &ucfg);
++	if (IS_ERR(b->usb))
++		return dev_err_probe(dev, PTR_ERR(b->usb), "usb register\n");
++
++	b->last_health = POWER_SUPPLY_HEALTH_GOOD;
++	ret = devm_delayed_work_autocancel(dev, &b->poll, bat_poll);
++	if (ret)
++		return ret;
++	schedule_delayed_work(&b->poll, msecs_to_jiffies(POLL_MS));
++	return 0;
++}
++
++static const struct of_device_id pmi632_bat_of_match[] = {
++	{ .compatible = "qcom,pmi632-battery" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, pmi632_bat_of_match);
++
++static struct platform_driver pmi632_bat_driver = {
++	.probe = pmi632_bat_probe,
++	.driver = {
++		.name = "qcom-pmi632-battery",
++		.of_match_table = pmi632_bat_of_match,
++	},
++};
++module_platform_driver(pmi632_bat_driver);
++
++MODULE_DESCRIPTION("Qualcomm PMI632 battery and charger");
++MODULE_LICENSE("GPL");
++MODULE_IMPORT_NS("IIO_CONSUMER");
+-- 
+2.43.0
+

@@ -1,0 +1,395 @@
+From 206168340f0260d2ce2eaa7082cc2c53bb126c4a Mon Sep 17 00:00:00 2001
+From: benoirczar-ml <266089682+benoirczar-ml@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 01:21:28 +0100
+Subject: [PATCH 20/31] dzwiek: ADSP SM6125, wzmacniacz MAX98937, karta willow
+
+---
+ drivers/remoteproc/qcom_q6v5_pas.c |  16 ++
+ sound/soc/codecs/Kconfig           |   7 +
+ sound/soc/codecs/Makefile          |   2 +
+ sound/soc/codecs/max98937.c        | 288 +++++++++++++++++++++++++++++
+ sound/soc/qcom/sm8250.c            |   1 +
+ 5 files changed, 314 insertions(+)
+ create mode 100644 sound/soc/codecs/max98937.c
+
+diff --git a/drivers/remoteproc/qcom_q6v5_pas.c b/drivers/remoteproc/qcom_q6v5_pas.c
+index e7dfad27e..96b1fa9e0 100644
+--- a/drivers/remoteproc/qcom_q6v5_pas.c
++++ b/drivers/remoteproc/qcom_q6v5_pas.c
+@@ -1225,6 +1225,21 @@ static const struct qcom_pas_data msm8996_adsp_resource = {
+ 	.ssctl_id = 0x14,
+ };
+ 
++/* Started from user space: the firmware lives on the root file system */
++static const struct qcom_pas_data sm6125_adsp_resource = {
++	.crash_reason_smem = 423,
++	.firmware_name = "adsp.mdt",
++	.pas_id = 1,
++	.auto_boot = false,
++	.proxy_pd_names = (char*[]){
++		"cx",
++		NULL
++	},
++	.ssr_name = "lpass",
++	.sysmon_name = "adsp",
++	.ssctl_id = 0x14,
++};
++
+ static const struct qcom_pas_data cdsp_resource_init = {
+ 	.crash_reason_smem = 601,
+ 	.firmware_name = "cdsp.mdt",
+@@ -2045,6 +2060,7 @@ static const struct of_device_id qcom_pas_of_match[] = {
+ 	{ .compatible = "qcom,sm6115-adsp-pas", .data = &adsp_resource_init },
+ 	{ .compatible = "qcom,sm6115-cdsp-pas", .data = &cdsp_resource_init },
+ 	{ .compatible = "qcom,sm6115-mpss-pas", .data = &sc8180x_mpss_resource },
++	{ .compatible = "qcom,sm6125-adsp-pas", .data = &sm6125_adsp_resource },
+ 	{ .compatible = "qcom,sm6350-adsp-pas", .data = &sm6350_adsp_resource },
+ 	{ .compatible = "qcom,sm6350-cdsp-pas", .data = &sm6350_cdsp_resource },
+ 	{ .compatible = "qcom,sm6350-mpss-pas", .data = &mpss_resource_init },
+diff --git a/sound/soc/codecs/Kconfig b/sound/soc/codecs/Kconfig
+index ba59dabee..adcecd55d 100644
+--- a/sound/soc/codecs/Kconfig
++++ b/sound/soc/codecs/Kconfig
+@@ -1476,6 +1476,13 @@ config SND_SOC_MAX98927
+ 	tristate "Maxim Integrated MAX98927 Speaker Amplifier"
+ 	depends on I2C
+ 
++config SND_SOC_MAX98937
++	tristate "Maxim Integrated MAX98937 Speaker Amplifier"
++	depends on I2C
++	select REGMAP_I2C
++	help
++	  Boosted mono speaker amplifier, found in the Xiaomi Redmi Note 8T.
++
+ config SND_SOC_MAX98520
+ 	tristate "Maxim Integrated MAX98520 Speaker Amplifier"
+ 	depends on I2C
+diff --git a/sound/soc/codecs/Makefile b/sound/soc/codecs/Makefile
+index 3826f9e4f..94026a988 100644
+--- a/sound/soc/codecs/Makefile
++++ b/sound/soc/codecs/Makefile
+@@ -177,6 +177,7 @@ snd-soc-max9867-y := max9867.o
+ snd-soc-max98925-y := max98925.o
+ snd-soc-max98926-y := max98926.o
+ snd-soc-max98927-y := max98927.o
++snd-soc-max98937-y := max98937.o
+ snd-soc-max98520-y := max98520.o
+ snd-soc-max98363-y := max98363.o
+ snd-soc-max98373-y := max98373.o
+@@ -619,6 +620,7 @@ obj-$(CONFIG_SND_SOC_MAX98371)	+= snd-soc-max98371.o
+ obj-$(CONFIG_SND_SOC_MAX9867)	+= snd-soc-max9867.o
+ obj-$(CONFIG_SND_SOC_MAX98925)	+= snd-soc-max98925.o
+ obj-$(CONFIG_SND_SOC_MAX98926)	+= snd-soc-max98926.o
++obj-$(CONFIG_SND_SOC_MAX98937)	+= snd-soc-max98937.o
+ obj-$(CONFIG_SND_SOC_MAX98927)	+= snd-soc-max98927.o
+ obj-$(CONFIG_SND_SOC_MAX98520)	+= snd-soc-max98520.o
+ obj-$(CONFIG_SND_SOC_MAX98363)	+= snd-soc-max98363.o
+diff --git a/sound/soc/codecs/max98937.c b/sound/soc/codecs/max98937.c
+new file mode 100644
+index 000000000..670f5d70b
+--- /dev/null
++++ b/sound/soc/codecs/max98937.c
+@@ -0,0 +1,288 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * MAX98937 boosted mono speaker amplifier
++ *
++ * Same family as the MAX98927, but with a different register layout. The
++ * layout and the start-up values come from the behaviour of the vendor kernel
++ * module of the Xiaomi Redmi Note 8T.
++ *
++ * The vendor system runs a speaker protection algorithm on the DSP. There is
++ * none here, so boost voltage and output gain are kept well below the vendor
++ * values.
++ */
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/module.h>
++#include <linux/regmap.h>
++#include <sound/pcm_params.h>
++#include <sound/soc.h>
++#include <sound/tlv.h>
++
++#define MAX98937_PCM_MODE_CFG		0x0023
++#define  PCM_CHANSZ_MASK		GENMASK(7, 6)
++#define  PCM_CHANSZ_16			BIT(6)
++#define  PCM_CHANSZ_32			GENMASK(7, 6)
++#define  PCM_FORMAT_MASK		GENMASK(5, 3)
++#define  PCM_FORMAT_LJ			BIT(3)
++#define  PCM_BCLK_INV			BIT(2)
++#define MAX98937_PCM_MASTER_MODE	0x0024
++#define MAX98937_PCM_CLK_SETUP		0x0025
++#define MAX98937_PCM_SR_SETUP1		0x0026
++#define MAX98937_PCM_SR_SETUP2		0x0027
++#define MAX98937_SPK_MONO_A		0x0028
++#define MAX98937_AMP_VOL		0x0036
++#define MAX98937_AMP_EN			0x0039
++#define MAX98937_SPK_GAIN		0x003b
++#define MAX98937_MEAS_EN		0x003d
++#define MAX98937_BOOST_VOLTAGE		0x003f
++#define MAX98937_TUNE			0x030d
++#define MAX98937_GLOBAL_EN		0x0500
++#define MAX98937_REV_ID			0x0600	/* write: unlock key */
++
++struct max98937 {
++	struct regmap *regmap;
++	struct gpio_desc *reset;
++};
++
++static const struct reg_sequence max98937_init[] = {
++	/* sum of both channels, I/V feedback in slots 0 and 1 */
++	{ 0x0040, 0x01 }, { 0x001e, 0x01 }, { 0x0018, 0x03 }, { 0x001a, 0x03 },
++	{ 0x001c, 0xfc }, { MAX98937_SPK_MONO_A, 0x80 }, { 0x0029, 0x01 },
++
++	{ 0x0011, 0x03 }, { 0x0053, 0x00 }, { 0x0055, 0x00 }, { 0x005e, 0x16 },
++	{ 0x005f, 0x00 }, { 0x0060, 0x0c }, { 0x0061, 0x0c }, { 0x0062, 0x12 },
++	{ 0x0063, 0x00 }, { 0x0064, 0x0c }, { 0x0065, 0x0c }, { 0x0066, 0x0e },
++	{ 0x0067, 0x03 }, { 0x0068, 0x18 }, { 0x0069, 0x18 }, { 0x006a, 0x0a },
++	{ 0x006b, 0x00 }, { 0x006c, 0x80 }, { 0x006d, 0x00 }, { 0x005a, 0x00 },
++	{ 0x005b, 0x00 }, { 0x005c, 0x1f }, { 0x005d, 0x00 }, { 0x0042, 0x07 },
++	{ 0x0014, 0x75 }, { 0x0015, 0x8c }, { 0x0017, 0x55 }, { 0x003e, 0xf7 },
++	{ MAX98937_PCM_MODE_CFG, 0x40 }, { 0x003a, 0x00 }, { 0x001b, 0x00 },
++	{ 0x0019, 0x00 }, { 0x001f, 0x03 }, { 0x001d, 0xff },
++	{ MAX98937_MEAS_EN, 0x03 }, { 0x0035, 0x00 }, { MAX98937_AMP_VOL, 0x38 },
++	{ 0x0037, 0x0f }, { MAX98937_SPK_GAIN, 0x51 }, { 0x003c, 0xa0 },
++	{ MAX98937_BOOST_VOLTAGE, 0x00 }, { 0x0041, 0x40 }, { 0x0043, 0x00 },
++	{ 0x0044, 0xff }, { 0x0016, 0x08 }, { 0x0073, 0x0f }, { 0x0077, 0x01 },
++	{ 0x0052, 0x02 }, { 0x0020, 0x00 }, { 0x0021, 0x00 }, { 0x0022, 0x00 },
++	{ 0x004e, 0x10 }, { 0x0079, 0x45 }, { 0x007a, 0x2b }, { 0x007b, 0x04 },
++};
++
++static int max98937_set_fmt(struct snd_soc_dai *dai, unsigned int fmt)
++{
++	struct max98937 *max = snd_soc_component_get_drvdata(dai->component);
++	unsigned int val = 0;
++
++	if ((fmt & SND_SOC_DAIFMT_CLOCK_PROVIDER_MASK) != SND_SOC_DAIFMT_CBC_CFC)
++		return -EINVAL;
++
++	switch (fmt & SND_SOC_DAIFMT_INV_MASK) {
++	case SND_SOC_DAIFMT_NB_NF:
++		break;
++	case SND_SOC_DAIFMT_IB_NF:
++		val |= PCM_BCLK_INV;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	switch (fmt & SND_SOC_DAIFMT_FORMAT_MASK) {
++	case SND_SOC_DAIFMT_I2S:
++		break;
++	case SND_SOC_DAIFMT_LEFT_J:
++		val |= PCM_FORMAT_LJ;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	regmap_update_bits(max->regmap, MAX98937_PCM_MASTER_MODE, 0x3, 0);
++	return regmap_update_bits(max->regmap, MAX98937_PCM_MODE_CFG,
++				  PCM_FORMAT_MASK | PCM_BCLK_INV, val);
++}
++
++static int max98937_hw_params(struct snd_pcm_substream *substream,
++			      struct snd_pcm_hw_params *params,
++			      struct snd_soc_dai *dai)
++{
++	static const unsigned int rates[] = {
++		8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000
++	};
++	struct max98937 *max = snd_soc_component_get_drvdata(dai->component);
++	unsigned int size, bsel, sr;
++
++	switch (params_width(params)) {
++	case 16:
++		size = PCM_CHANSZ_16;
++		bsel = 2;	/* 32 clocks per frame */
++		break;
++	case 24:
++	case 32:
++		size = PCM_CHANSZ_32;
++		bsel = 4;	/* 64 clocks per frame */
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	for (sr = 0; sr < ARRAY_SIZE(rates); sr++)
++		if (rates[sr] == params_rate(params))
++			break;
++	if (sr == ARRAY_SIZE(rates))
++		return -EINVAL;
++
++	regmap_update_bits(max->regmap, MAX98937_PCM_MODE_CFG, PCM_CHANSZ_MASK, size);
++	regmap_update_bits(max->regmap, MAX98937_PCM_SR_SETUP1, 0x0f, sr);
++	regmap_write(max->regmap, MAX98937_PCM_SR_SETUP2, sr << 4 | sr);
++	return regmap_update_bits(max->regmap, MAX98937_PCM_CLK_SETUP, 0x0f, bsel);
++}
++
++/* The amplifier may only run while the bit clock does */
++static int max98937_mute(struct snd_soc_dai *dai, int mute, int stream)
++{
++	struct max98937 *max = snd_soc_component_get_drvdata(dai->component);
++	int ret;
++
++	if (stream != SNDRV_PCM_STREAM_PLAYBACK)
++		return 0;
++
++	if (mute) {
++		regmap_write(max->regmap, MAX98937_GLOBAL_EN, 0);
++		return regmap_update_bits(max->regmap, MAX98937_AMP_EN, 1, 0);
++	}
++
++	regmap_update_bits(max->regmap, MAX98937_AMP_EN, 1, 1);
++	ret = regmap_write(max->regmap, MAX98937_GLOBAL_EN, 1);
++	/* undocumented vendor tuning; the chip may refuse it, sound still works */
++	regmap_write(max->regmap, MAX98937_REV_ID, 0x54);
++	regmap_write(max->regmap, MAX98937_REV_ID, 0x4d);
++	regmap_write(max->regmap, MAX98937_TUNE, 0x40);
++	return ret;
++}
++
++static const struct snd_soc_dai_ops max98937_dai_ops = {
++	.set_fmt = max98937_set_fmt,
++	.hw_params = max98937_hw_params,
++	.mute_stream = max98937_mute,
++	.no_capture_mute = 1,
++};
++
++static struct snd_soc_dai_driver max98937_dai = {
++	.name = "max98937-aif1",
++	.playback = {
++		.stream_name = "HiFi Playback",
++		.channels_min = 1,
++		.channels_max = 2,
++		.rates = SNDRV_PCM_RATE_8000_48000,
++		.formats = SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE |
++			   SNDRV_PCM_FMTBIT_S32_LE,
++	},
++	.ops = &max98937_dai_ops,
++};
++
++/* 0.25 dB steps, 0x40 is 0 dB; nothing above that is offered */
++static const DECLARE_TLV_DB_SCALE(max98937_digital_tlv, -1600, 25, 0);
++static const DECLARE_TLV_DB_SCALE(max98937_gain_tlv, 300, 300, 0);
++
++static const struct snd_kcontrol_new max98937_controls[] = {
++	SOC_SINGLE_TLV("Digital Volume", MAX98937_AMP_VOL, 0, 0x40, 0, max98937_digital_tlv),
++	SOC_SINGLE_TLV("Amp Gain Volume", MAX98937_SPK_GAIN, 0, 2, 0, max98937_gain_tlv),
++};
++
++static const struct snd_soc_dapm_widget max98937_widgets[] = {
++	SND_SOC_DAPM_DAC("Amp", "HiFi Playback", SND_SOC_NOPM, 0, 0),
++	SND_SOC_DAPM_OUTPUT("SPK_OUT"),
++};
++
++static const struct snd_soc_dapm_route max98937_routes[] = {
++	{ "SPK_OUT", NULL, "Amp" },
++};
++
++static const struct snd_soc_component_driver max98937_component = {
++	.controls = max98937_controls,
++	.num_controls = ARRAY_SIZE(max98937_controls),
++	.dapm_widgets = max98937_widgets,
++	.num_dapm_widgets = ARRAY_SIZE(max98937_widgets),
++	.dapm_routes = max98937_routes,
++	.num_dapm_routes = ARRAY_SIZE(max98937_routes),
++	.idle_bias_on = 1,
++	.use_pmdown_time = 1,
++	.endianness = 1,
++};
++
++static const struct regmap_config max98937_regmap = {
++	.reg_bits = 16,
++	.val_bits = 8,
++	.max_register = MAX98937_REV_ID,
++};
++
++static int max98937_probe(struct i2c_client *i2c)
++{
++	struct device *dev = &i2c->dev;
++	struct max98937 *max;
++	unsigned int rev;
++	int ret;
++
++	max = devm_kzalloc(dev, sizeof(*max), GFP_KERNEL);
++	if (!max)
++		return -ENOMEM;
++	i2c_set_clientdata(i2c, max);
++
++	max->regmap = devm_regmap_init_i2c(i2c, &max98937_regmap);
++	if (IS_ERR(max->regmap))
++		return dev_err_probe(dev, PTR_ERR(max->regmap), "no regmap\n");
++
++	max->reset = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_HIGH);
++	if (IS_ERR(max->reset))
++		return dev_err_probe(dev, PTR_ERR(max->reset), "no reset gpio\n");
++	usleep_range(10000, 11000);
++	gpiod_set_value_cansleep(max->reset, 0);
++	usleep_range(10000, 11000);
++
++	ret = regmap_read(max->regmap, MAX98937_REV_ID, &rev);
++	if (ret)
++		return dev_err_probe(dev, ret, "cannot read revision\n");
++	if (!(rev & BIT(6))) {
++		gpiod_set_value_cansleep(max->reset, 1);
++		return dev_err_probe(dev, -ENODEV, "not a MAX98937, id %#x\n", rev);
++	}
++	dev_info(dev, "MAX98937 revision %#x\n", rev);
++
++	ret = regmap_multi_reg_write(max->regmap, max98937_init, ARRAY_SIZE(max98937_init));
++	if (ret)
++		return dev_err_probe(dev, ret, "cannot write defaults\n");
++
++	return devm_snd_soc_register_component(dev, &max98937_component, &max98937_dai, 1);
++}
++
++static void max98937_remove(struct i2c_client *i2c)
++{
++	struct max98937 *max = i2c_get_clientdata(i2c);
++
++	gpiod_set_value_cansleep(max->reset, 1);
++}
++
++static const struct i2c_device_id max98937_id[] = {
++	{ .name = "max98937" },
++	{ }
++};
++MODULE_DEVICE_TABLE(i2c, max98937_id);
++
++static const struct of_device_id max98937_of_match[] = {
++	{ .compatible = "maxim,max98937" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, max98937_of_match);
++
++static struct i2c_driver max98937_driver = {
++	.driver = {
++		.name = "max98937",
++		.of_match_table = max98937_of_match,
++	},
++	.probe = max98937_probe,
++	.remove = max98937_remove,
++	.id_table = max98937_id,
++};
++module_i2c_driver(max98937_driver);
++
++MODULE_DESCRIPTION("ASoC MAX98937 speaker amplifier driver");
++MODULE_LICENSE("GPL");
+diff --git a/sound/soc/qcom/sm8250.c b/sound/soc/qcom/sm8250.c
+index d0015e5f5..ef1d83cbd 100644
+--- a/sound/soc/qcom/sm8250.c
++++ b/sound/soc/qcom/sm8250.c
+@@ -231,6 +231,7 @@ static const struct of_device_id snd_sm8250_dt_match[] = {
+ 	{ .compatible = "qcom,qrb5165-rb5-sndcard", .data = "sm8250" },
+ 	{ .compatible = "qcom,sdm660-sndcard", .data = "sdm660" },
+ 	{ .compatible = "qcom,sm8250-sndcard", .data = "sm8250" },
++	{ .compatible = "xiaomi,willow-sndcard", .data = "sm6125" },
+ 	{}
+ };
+ 
+-- 
+2.43.0
+

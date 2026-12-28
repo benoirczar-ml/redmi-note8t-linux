@@ -1,0 +1,10 @@
+#!/usr/bin/env python3
+# plansza: grube czarno-biale pasy, biala ramka, duze X - ma byc widoczna pod latarka
+import numpy as np,fcntl,struct
+W,H=1080,2340;S=int(open('/sys/class/graphics/fb0/stride').read())//4
+a=np.zeros((H,S),np.uint32);y,x=np.mgrid[0:H,0:W];B=0xffffff
+o=((y//195)%2==0);a[:,:W]=np.where(o,B,0)
+m=(y>780)&(y<1560);a[:,:W][m]=0
+k=(np.abs((x-W/2)-(y-1170))<60)|(np.abs((x-W/2)+(y-1170))<60);a[:,:W][m&k]=B
+a[:20,:W]=B;a[-20:,:W]=B;a[:,:20]=B;a[:,W-20:W]=B
+open('/dev/fb0','r+b').write(a.tobytes())

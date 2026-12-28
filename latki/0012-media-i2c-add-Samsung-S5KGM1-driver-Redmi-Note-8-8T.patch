@@ -1,0 +1,1054 @@
+From 21a912adb6e5eba0e0d17006f407613267368b08 Mon Sep 17 00:00:00 2001
+From: benoirczar-ml <266089682+benoirczar-ml@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 19:30:32 +0100
+Subject: [PATCH 12/31] media: i2c: add Samsung S5KGM1 driver (Redmi Note 8/8T)
+
+Based on the S5KJN1 driver, for 2 or 4 lanes. The register settings are only
+known from the vendor camera library, so they are not included: the driver
+loads them from a file that the user extracts from the phone.
+---
+ drivers/media/i2c/Kconfig          |   9 +
+ drivers/media/i2c/Makefile         |   1 +
+ drivers/media/i2c/s5kgm1.c         | 896 +++++++++++++++++++++++++++++
+ drivers/media/i2c/sensor-regs-fw.h |  94 +++
+ 4 files changed, 1000 insertions(+)
+ create mode 100644 drivers/media/i2c/s5kgm1.c
+ create mode 100644 drivers/media/i2c/sensor-regs-fw.h
+
+diff --git a/drivers/media/i2c/Kconfig b/drivers/media/i2c/Kconfig
+index 11c302525..5ccb2df25 100644
+--- a/drivers/media/i2c/Kconfig
++++ b/drivers/media/i2c/Kconfig
+@@ -858,6 +858,15 @@ config VIDEO_S5K6A3
+ 	  This is a V4L2 sensor driver for Samsung S5K6A3 raw
+ 	  camera sensor.
+ 
++config VIDEO_S5KGM1
++	tristate "Samsung S5KGM1 sensor support"
++	select FW_LOADER
++	select V4L2_CCI_I2C
++	help
++	  This is a V4L2 sensor driver for the 48 MP Samsung S5KGM1 camera.
++	  Its register settings are not part of the driver and have to be
++	  extracted from the vendor software of the phone.
++
+ config VIDEO_S5KJN1
+ 	tristate "Samsung S5KJN1 sensor support"
+ 	select V4L2_CCI_I2C
+diff --git a/drivers/media/i2c/Makefile b/drivers/media/i2c/Makefile
+index 59e31af45..d3d063078 100644
+--- a/drivers/media/i2c/Makefile
++++ b/drivers/media/i2c/Makefile
+@@ -136,6 +136,7 @@ obj-$(CONFIG_VIDEO_S5C73M3) += s5c73m3/
+ obj-$(CONFIG_VIDEO_S5K3M5) += s5k3m5.o
+ obj-$(CONFIG_VIDEO_S5K5BAF) += s5k5baf.o
+ obj-$(CONFIG_VIDEO_S5K6A3) += s5k6a3.o
++obj-$(CONFIG_VIDEO_S5KGM1) += s5kgm1.o
+ obj-$(CONFIG_VIDEO_S5KJN1) += s5kjn1.o
+ obj-$(CONFIG_VIDEO_S5KJN5) += s5kjn5.o
+ obj-$(CONFIG_VIDEO_SAA6588) += saa6588.o
+diff --git a/drivers/media/i2c/s5kgm1.c b/drivers/media/i2c/s5kgm1.c
+new file mode 100644
+index 000000000..b7be179b4
+--- /dev/null
++++ b/drivers/media/i2c/s5kgm1.c
+@@ -0,0 +1,896 @@
++// SPDX-License-Identifier: GPL-2.0
++// Copyright (c) 2025 Linaro Ltd
++// S5KGM1 (Redmi Note 8/8T) based on the S5KJN1 driver, register settings loaded from a file
++
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/module.h>
++#include <linux/pm_runtime.h>
++#include <linux/regulator/consumer.h>
++#include <linux/units.h>
++#include <media/v4l2-cci.h>
++#include <media/v4l2-ctrls.h>
++#include <media/v4l2-device.h>
++#include <media/v4l2-fwnode.h>
++
++#include "sensor-regs-fw.h"
++
++#define S5KGM1_LINK_FREQ_576MHZ		(576ULL * HZ_PER_MHZ)
++#define S5KGM1_MCLK_FREQ_24MHZ		(24 * HZ_PER_MHZ)
++#define S5KGM1_DATA_LANES		4
++
++/* Register map is similar to MIPI CCS compliant camera sensors */
++#define S5KGM1_REG_CHIP_ID		CCI_REG16(0x0000)
++#define S5KGM1_CHIP_ID			0x08d1
++
++#define S5KGM1_REG_CTRL_MODE		CCI_REG8(0x0100)
++#define S5KGM1_MODE_STREAMING		BIT(0)
++
++#define S5KGM1_REG_ORIENTATION		CCI_REG8(0x0101)
++#define S5KGM1_VFLIP			BIT(1)
++#define S5KGM1_HFLIP			BIT(0)
++
++#define S5KGM1_REG_EXPOSURE		CCI_REG16(0x0202)
++#define S5KGM1_EXPOSURE_MIN		8
++#define S5KGM1_EXPOSURE_STEP		1
++
++#define S5KGM1_REG_AGAIN		CCI_REG16(0x0204)
++#define S5KGM1_AGAIN_MIN		1
++#define S5KGM1_AGAIN_MAX		16
++#define S5KGM1_AGAIN_STEP		1
++#define S5KGM1_AGAIN_DEFAULT		6
++#define S5KGM1_AGAIN_SHIFT		5
++
++#define S5KGM1_REG_LANE_MODE		CCI_REG8(0x0114)
++
++#define S5KGM1_REG_VTS			CCI_REG16(0x0340)
++#define S5KGM1_VTS_MAX			0xffff
++
++#define S5KGM1_REG_HTS			CCI_REG16(0x0342)
++#define S5KGM1_REG_X_ADDR_START		CCI_REG16(0x0344)
++#define S5KGM1_REG_Y_ADDR_START		CCI_REG16(0x0346)
++#define S5KGM1_REG_X_ADDR_END		CCI_REG16(0x0348)
++#define S5KGM1_REG_Y_ADDR_END		CCI_REG16(0x034a)
++#define S5KGM1_REG_X_OUTPUT_SIZE	CCI_REG16(0x034c)
++#define S5KGM1_REG_Y_OUTPUT_SIZE	CCI_REG16(0x034e)
++
++#define S5KGM1_REG_TEST_PATTERN		CCI_REG16(0x0600)
++
++#define to_s5kgm1(_sd)			container_of(_sd, struct s5kgm1, sd)
++
++static const s64 s5kgm1_link_freq_menu[] = {
++	S5KGM1_LINK_FREQ_576MHZ,
++};
++
++/* List of supported formats to cover horizontal and vertical flip controls */
++static const u32 s5kgm1_mbus_formats[] = {
++	MEDIA_BUS_FMT_SGRBG10_1X10,	MEDIA_BUS_FMT_SRGGB10_1X10,
++	MEDIA_BUS_FMT_SBGGR10_1X10,	MEDIA_BUS_FMT_SGBRG10_1X10,
++};
++
++/* Lists in the settings file */
++enum { S5KGM1_REGS_INIT, S5KGM1_REGS_MODE0, S5KGM1_REGS_MODE1, S5KGM1_REGS_NUM };
++
++struct s5kgm1_mode {
++	u32 width;			/* Frame width in pixels */
++	u32 height;			/* Frame height in pixels */
++	u32 hts;			/* Horizontal timing size */
++	u32 vts;			/* Default vertical timing size */
++	u32 exposure;			/* Default exposure value */
++	u32 exposure_margin;		/* Exposure margin */
++
++	unsigned int regs;	/* List with register settings */
++};
++
++static const char * const s5kgm1_test_pattern_menu[] = {
++	"Disabled",
++	"Solid color",
++	"Color bars",
++	"Fade to grey color bars",
++	"PN9",
++};
++
++struct s5kgm1 {
++	struct device *dev;
++	struct regmap *regmap;
++	struct clk *mclk;
++	struct gpio_desc *reset_gpio;
++	struct regulator *afvdd;	/* Autofocus actuator power */
++	struct regulator *vdda;		/* Analog power */
++	struct regulator *vddd;		/* Digital core power */
++	struct regulator *vddio;	/* Digital I/O power */
++
++	struct v4l2_subdev sd;
++	struct media_pad pad;
++
++	struct v4l2_ctrl_handler ctrl_handler;
++	struct v4l2_ctrl *link_freq;
++	struct v4l2_ctrl *pixel_rate;
++	struct v4l2_ctrl *hblank;
++	struct v4l2_ctrl *vblank;
++	struct v4l2_ctrl *exposure;
++	struct v4l2_ctrl *vflip;
++	struct v4l2_ctrl *hflip;
++
++	const struct s5kgm1_mode *mode;
++	unsigned int lanes;
++	struct sensor_regs_list regs[S5KGM1_REGS_NUM];
++};
++
++static const struct s5kgm1_mode s5kgm1_supported_modes[] = {
++	{
++		.width = 4000,
++		.height = 3000,
++		.hts = 5024,
++		.vts = 3194,
++		.exposure = 2994,
++		.exposure_margin = 8,
++		.regs = S5KGM1_REGS_MODE0,
++	},
++	{
++		.width = 4000,
++		.height = 2256,
++		.hts = 5024,
++		.vts = 3166,
++		.exposure = 2966,
++		.exposure_margin = 8,
++		.regs = S5KGM1_REGS_MODE1,
++	},
++};
++
++static int s5kgm1_set_ctrl(struct v4l2_ctrl *ctrl)
++{
++	struct s5kgm1 *s5kgm1 = container_of(ctrl->handler, struct s5kgm1,
++					     ctrl_handler);
++	const struct s5kgm1_mode *mode = s5kgm1->mode;
++	s64 exposure_max;
++	int ret;
++
++	/* Propagate change of current control to all related controls */
++	switch (ctrl->id) {
++	case V4L2_CID_VBLANK:
++		/* Update max exposure while meeting expected vblanking */
++		exposure_max = mode->height + ctrl->val - mode->exposure_margin;
++		__v4l2_ctrl_modify_range(s5kgm1->exposure,
++					 s5kgm1->exposure->minimum,
++					 exposure_max,
++					 s5kgm1->exposure->step,
++					 s5kgm1->exposure->default_value);
++		break;
++	}
++
++	/* V4L2 controls are applied, when sensor is powered up for streaming */
++	if (!pm_runtime_get_if_active(s5kgm1->dev))
++		return 0;
++
++	switch (ctrl->id) {
++	case V4L2_CID_ANALOGUE_GAIN:
++		ret = cci_write(s5kgm1->regmap, S5KGM1_REG_AGAIN,
++				ctrl->val << S5KGM1_AGAIN_SHIFT, NULL);
++		break;
++	case V4L2_CID_EXPOSURE:
++		ret = cci_write(s5kgm1->regmap, S5KGM1_REG_EXPOSURE,
++				ctrl->val, NULL);
++		break;
++	case V4L2_CID_VBLANK:
++		ret = cci_write(s5kgm1->regmap, S5KGM1_REG_VTS,
++				ctrl->val + mode->height, NULL);
++		break;
++	case V4L2_CID_VFLIP:
++	case V4L2_CID_HFLIP:
++		ret = cci_write(s5kgm1->regmap, S5KGM1_REG_ORIENTATION,
++				(s5kgm1->vflip->val ? S5KGM1_VFLIP : 0) |
++				(s5kgm1->hflip->val ? S5KGM1_HFLIP : 0), NULL);
++		break;
++	case V4L2_CID_TEST_PATTERN:
++		ret = cci_write(s5kgm1->regmap, S5KGM1_REG_TEST_PATTERN,
++				ctrl->val, NULL);
++		break;
++	default:
++		ret = -EINVAL;
++		break;
++	}
++
++	pm_runtime_put(s5kgm1->dev);
++
++	return ret;
++}
++
++static const struct v4l2_ctrl_ops s5kgm1_ctrl_ops = {
++	.s_ctrl = s5kgm1_set_ctrl,
++};
++
++static inline u64 s5kgm1_freq_to_pixel_rate(const u64 freq, unsigned int lanes)
++{
++	return div_u64(freq * 2 * lanes, 10);
++}
++
++/* Two lanes carry half of the data rate, so lines have to be twice as long */
++static inline u32 s5kgm1_hts(const struct s5kgm1 *s5kgm1,
++			     const struct s5kgm1_mode *mode)
++{
++	return mode->hts * S5KGM1_DATA_LANES / s5kgm1->lanes;
++}
++
++static int s5kgm1_init_controls(struct s5kgm1 *s5kgm1)
++{
++	struct v4l2_ctrl_handler *ctrl_hdlr = &s5kgm1->ctrl_handler;
++	const struct s5kgm1_mode *mode = s5kgm1->mode;
++	s64 pixel_rate, hblank, vblank, exposure_max;
++	struct v4l2_fwnode_device_properties props;
++	int ret;
++
++	v4l2_ctrl_handler_init(ctrl_hdlr, 9);
++
++	s5kgm1->link_freq = v4l2_ctrl_new_int_menu(ctrl_hdlr, &s5kgm1_ctrl_ops,
++					V4L2_CID_LINK_FREQ,
++					ARRAY_SIZE(s5kgm1_link_freq_menu) - 1,
++					0, s5kgm1_link_freq_menu);
++	if (s5kgm1->link_freq)
++		s5kgm1->link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
++
++	pixel_rate = s5kgm1_freq_to_pixel_rate(s5kgm1_link_freq_menu[0],
++					       s5kgm1->lanes);
++	s5kgm1->pixel_rate = v4l2_ctrl_new_std(ctrl_hdlr, &s5kgm1_ctrl_ops,
++					       V4L2_CID_PIXEL_RATE,
++					       0, pixel_rate, 1, pixel_rate);
++
++	hblank = s5kgm1_hts(s5kgm1, mode) - mode->width;
++	s5kgm1->hblank = v4l2_ctrl_new_std(ctrl_hdlr, &s5kgm1_ctrl_ops,
++					   V4L2_CID_HBLANK, hblank,
++					   hblank, 1, hblank);
++	if (s5kgm1->hblank)
++		s5kgm1->hblank->flags |= V4L2_CTRL_FLAG_READ_ONLY;
++
++	vblank = mode->vts - mode->height;
++	s5kgm1->vblank = v4l2_ctrl_new_std(ctrl_hdlr, &s5kgm1_ctrl_ops,
++					   V4L2_CID_VBLANK, vblank,
++					   S5KGM1_VTS_MAX - mode->height, 1,
++					   vblank);
++
++	v4l2_ctrl_new_std(ctrl_hdlr, &s5kgm1_ctrl_ops, V4L2_CID_ANALOGUE_GAIN,
++			  S5KGM1_AGAIN_MIN, S5KGM1_AGAIN_MAX,
++			  S5KGM1_AGAIN_STEP, S5KGM1_AGAIN_DEFAULT);
++
++	exposure_max = mode->vts - mode->exposure_margin;
++	s5kgm1->exposure = v4l2_ctrl_new_std(ctrl_hdlr, &s5kgm1_ctrl_ops,
++					     V4L2_CID_EXPOSURE,
++					     S5KGM1_EXPOSURE_MIN,
++					     exposure_max,
++					     S5KGM1_EXPOSURE_STEP,
++					     mode->exposure);
++
++	v4l2_ctrl_new_std_menu_items(ctrl_hdlr, &s5kgm1_ctrl_ops,
++				     V4L2_CID_TEST_PATTERN,
++				     ARRAY_SIZE(s5kgm1_test_pattern_menu) - 1,
++				     0, 0, s5kgm1_test_pattern_menu);
++
++	s5kgm1->hflip = v4l2_ctrl_new_std(ctrl_hdlr, &s5kgm1_ctrl_ops,
++					  V4L2_CID_HFLIP, 0, 1, 1, 0);
++	if (s5kgm1->hflip)
++		s5kgm1->hflip->flags |= V4L2_CTRL_FLAG_MODIFY_LAYOUT;
++
++	s5kgm1->vflip = v4l2_ctrl_new_std(ctrl_hdlr, &s5kgm1_ctrl_ops,
++					  V4L2_CID_VFLIP, 0, 1, 1, 0);
++	if (s5kgm1->vflip)
++		s5kgm1->vflip->flags |= V4L2_CTRL_FLAG_MODIFY_LAYOUT;
++
++	ret = v4l2_fwnode_device_parse(s5kgm1->dev, &props);
++	if (ret)
++		goto error_free_hdlr;
++
++	ret = v4l2_ctrl_new_fwnode_properties(ctrl_hdlr, &s5kgm1_ctrl_ops,
++					      &props);
++	if (ret)
++		goto error_free_hdlr;
++
++	s5kgm1->sd.ctrl_handler = ctrl_hdlr;
++
++	return 0;
++
++error_free_hdlr:
++	v4l2_ctrl_handler_free(ctrl_hdlr);
++
++	return ret;
++}
++
++static int s5kgm1_enable_streams(struct v4l2_subdev *sd,
++				 struct v4l2_subdev_state *state, u32 pad,
++				 u64 streams_mask)
++{
++	struct s5kgm1 *s5kgm1 = to_s5kgm1(sd);
++	const struct sensor_regs_list *init = &s5kgm1->regs[S5KGM1_REGS_INIT];
++	const struct sensor_regs_list *mode = &s5kgm1->regs[s5kgm1->mode->regs];
++	int ret;
++
++	ret = pm_runtime_resume_and_get(s5kgm1->dev);
++	if (ret)
++		return ret;
++
++	/* Page pointer, set version and soft reset, order taken from vendor settings */
++	cci_write(s5kgm1->regmap, CCI_REG16(0x6028), 0x4000, &ret);
++	cci_write(s5kgm1->regmap, CCI_REG16(0x0000), 0x0009, &ret);
++	cci_write(s5kgm1->regmap, CCI_REG16(0x0000), S5KGM1_CHIP_ID, &ret);
++	cci_write(s5kgm1->regmap, CCI_REG16(0x6010), 0x0001, &ret);
++	if (ret)
++		goto error;
++
++	usleep_range(4 * USEC_PER_MSEC, 5 * USEC_PER_MSEC);
++
++	/* Sensor init settings */
++	cci_multi_reg_write(s5kgm1->regmap, init->regs, init->num_regs, &ret);
++	cci_multi_reg_write(s5kgm1->regmap, mode->regs, mode->num_regs, &ret);
++	if (s5kgm1->lanes != S5KGM1_DATA_LANES) {
++		cci_write(s5kgm1->regmap, S5KGM1_REG_LANE_MODE,
++			  s5kgm1->lanes - 1, &ret);
++		cci_write(s5kgm1->regmap, S5KGM1_REG_HTS,
++			  s5kgm1_hts(s5kgm1, s5kgm1->mode), &ret);
++	}
++	if (ret)
++		goto error;
++
++	ret = __v4l2_ctrl_handler_setup(s5kgm1->sd.ctrl_handler);
++
++	cci_write(s5kgm1->regmap, S5KGM1_REG_CTRL_MODE,
++		  S5KGM1_MODE_STREAMING, &ret);
++	if (ret)
++		goto error;
++
++	return 0;
++
++error:
++	dev_err(s5kgm1->dev, "failed to start streaming: %d\n", ret);
++	pm_runtime_put_autosuspend(s5kgm1->dev);
++
++	return ret;
++}
++
++static int s5kgm1_disable_streams(struct v4l2_subdev *sd,
++				  struct v4l2_subdev_state *state, u32 pad,
++				  u64 streams_mask)
++{
++	struct s5kgm1 *s5kgm1 = to_s5kgm1(sd);
++	int ret;
++
++	ret = cci_write(s5kgm1->regmap, S5KGM1_REG_CTRL_MODE, 0x0, NULL);
++	if (ret)
++		dev_err(s5kgm1->dev, "failed to stop streaming: %d\n", ret);
++
++	pm_runtime_put_autosuspend(s5kgm1->dev);
++
++	return ret;
++}
++
++static u32 s5kgm1_get_format_code(struct s5kgm1 *s5kgm1)
++{
++	unsigned int i;
++
++	i = (s5kgm1->vflip->val ? 2 : 0) | (s5kgm1->hflip->val ? 1 : 0);
++
++	return s5kgm1_mbus_formats[i];
++}
++
++static void s5kgm1_update_pad_format(struct s5kgm1 *s5kgm1,
++				     const struct s5kgm1_mode *mode,
++				     struct v4l2_mbus_framefmt *fmt)
++{
++	fmt->code = s5kgm1_get_format_code(s5kgm1);
++	fmt->width = mode->width;
++	fmt->height = mode->height;
++	fmt->field = V4L2_FIELD_NONE;
++	fmt->colorspace = V4L2_COLORSPACE_SRGB;
++	fmt->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
++	fmt->quantization = V4L2_QUANTIZATION_FULL_RANGE;
++	fmt->xfer_func = V4L2_XFER_FUNC_NONE;
++}
++
++static int s5kgm1_set_pad_format(struct v4l2_subdev *sd,
++				 const struct v4l2_subdev_client_info *ci,
++				 struct v4l2_subdev_state *state,
++				 struct v4l2_subdev_format *fmt)
++{
++	struct s5kgm1 *s5kgm1 = to_s5kgm1(sd);
++	s64 hblank, vblank, exposure_max;
++	const struct s5kgm1_mode *mode;
++
++	mode = v4l2_find_nearest_size(s5kgm1_supported_modes,
++				      ARRAY_SIZE(s5kgm1_supported_modes),
++				      width, height,
++				      fmt->format.width, fmt->format.height);
++
++	s5kgm1_update_pad_format(s5kgm1, mode, &fmt->format);
++
++	/* Format code could be updated with respect to flip controls */
++	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY || s5kgm1->mode == mode)
++		goto set_format;
++
++	/* Update limits and set FPS and exposure to default values */
++	hblank = s5kgm1_hts(s5kgm1, mode) - mode->width;
++	__v4l2_ctrl_modify_range(s5kgm1->hblank, hblank, hblank, 1, hblank);
++
++	vblank = mode->vts - mode->height;
++	__v4l2_ctrl_modify_range(s5kgm1->vblank, vblank,
++				 S5KGM1_VTS_MAX - mode->height, 1, vblank);
++	__v4l2_ctrl_s_ctrl(s5kgm1->vblank, vblank);
++
++	exposure_max = mode->vts - mode->exposure_margin;
++	__v4l2_ctrl_modify_range(s5kgm1->exposure, S5KGM1_EXPOSURE_MIN,
++				 exposure_max, S5KGM1_EXPOSURE_STEP,
++				 mode->exposure);
++	__v4l2_ctrl_s_ctrl(s5kgm1->exposure, mode->exposure);
++
++	if (s5kgm1->sd.ctrl_handler->error)
++		return s5kgm1->sd.ctrl_handler->error;
++
++	s5kgm1->mode = mode;
++
++set_format:
++	*v4l2_subdev_state_get_format(state, 0) = fmt->format;
++
++	return 0;
++}
++
++static int s5kgm1_enum_mbus_code(struct v4l2_subdev *sd,
++				 struct v4l2_subdev_state *sd_state,
++				 struct v4l2_subdev_mbus_code_enum *code)
++{
++	struct s5kgm1 *s5kgm1 = to_s5kgm1(sd);
++
++	/* Media bus code index is constant, but code formats are not */
++	if (code->index > 0)
++		return -EINVAL;
++
++	code->code = s5kgm1_get_format_code(s5kgm1);
++
++	return 0;
++}
++
++static int s5kgm1_enum_frame_size(struct v4l2_subdev *sd,
++				  struct v4l2_subdev_state *sd_state,
++				  struct v4l2_subdev_frame_size_enum *fse)
++{
++	struct s5kgm1 *s5kgm1 = to_s5kgm1(sd);
++
++	if (fse->index >= ARRAY_SIZE(s5kgm1_supported_modes))
++		return -EINVAL;
++
++	if (fse->code != s5kgm1_get_format_code(s5kgm1))
++		return -EINVAL;
++
++	fse->min_width = s5kgm1_supported_modes[fse->index].width;
++	fse->max_width = fse->min_width;
++	fse->min_height = s5kgm1_supported_modes[fse->index].height;
++	fse->max_height = fse->min_height;
++
++	return 0;
++}
++
++static int s5kgm1_get_selection(struct v4l2_subdev *sd,
++				const struct v4l2_subdev_client_info *ci,
++				struct v4l2_subdev_state *sd_state,
++				struct v4l2_subdev_selection *sel)
++{
++	struct s5kgm1 *s5kgm1 = to_s5kgm1(sd);
++
++	if (sel->which != V4L2_SUBDEV_FORMAT_ACTIVE)
++		return -EINVAL;
++
++	switch (sel->target) {
++	case V4L2_SEL_TGT_CROP:
++	case V4L2_SEL_TGT_CROP_BOUNDS:
++		sel->r.left = 0;
++		sel->r.top = 0;
++		sel->r.width = s5kgm1->mode->width;
++		sel->r.height = s5kgm1->mode->width;
++		return 0;
++	default:
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++static int s5kgm1_init_state(struct v4l2_subdev *sd,
++			     struct v4l2_subdev_state *state)
++{
++	struct s5kgm1 *s5kgm1 = to_s5kgm1(sd);
++	struct v4l2_subdev_format fmt = {
++		.which = V4L2_SUBDEV_FORMAT_TRY,
++		.pad = 0,
++		.format = {
++			/* Media bus code depends on current flip controls */
++			.width = s5kgm1->mode->width,
++			.height = s5kgm1->mode->height,
++		},
++	};
++
++	s5kgm1_set_pad_format(sd, NULL, state, &fmt);
++
++	return 0;
++}
++
++static const struct v4l2_subdev_video_ops s5kgm1_video_ops = {
++	.s_stream = v4l2_subdev_s_stream_helper,
++};
++
++static const struct v4l2_subdev_pad_ops s5kgm1_pad_ops = {
++	.set_fmt = s5kgm1_set_pad_format,
++	.get_fmt = v4l2_subdev_get_fmt,
++	.get_selection = s5kgm1_get_selection,
++	.enum_mbus_code = s5kgm1_enum_mbus_code,
++	.enum_frame_size = s5kgm1_enum_frame_size,
++	.enable_streams = s5kgm1_enable_streams,
++	.disable_streams = s5kgm1_disable_streams,
++};
++
++static const struct v4l2_subdev_ops s5kgm1_subdev_ops = {
++	.video = &s5kgm1_video_ops,
++	.pad = &s5kgm1_pad_ops,
++};
++
++static const struct v4l2_subdev_internal_ops s5kgm1_internal_ops = {
++	.init_state = s5kgm1_init_state,
++};
++
++static const struct media_entity_operations s5kgm1_subdev_entity_ops = {
++	.link_validate = v4l2_subdev_link_validate,
++};
++
++static int s5kgm1_identify_sensor(struct s5kgm1 *s5kgm1)
++{
++	u64 val;
++	int ret;
++
++	ret = cci_read(s5kgm1->regmap, S5KGM1_REG_CHIP_ID, &val, NULL);
++	if (ret) {
++		dev_err(s5kgm1->dev, "failed to read chip id: %d\n", ret);
++		return ret;
++	}
++
++	if (val != S5KGM1_CHIP_ID) {
++		dev_err(s5kgm1->dev, "chip id mismatch: %x!=%llx\n",
++			S5KGM1_CHIP_ID, val);
++		return -ENODEV;
++	}
++
++	return 0;
++}
++
++static int s5kgm1_check_hwcfg(struct s5kgm1 *s5kgm1)
++{
++	struct fwnode_handle *fwnode = dev_fwnode(s5kgm1->dev), *ep;
++	struct v4l2_fwnode_endpoint bus_cfg = {
++		.bus = {
++			.mipi_csi2 = {
++				.num_data_lanes = S5KGM1_DATA_LANES,
++			},
++		},
++		.bus_type = V4L2_MBUS_CSI2_DPHY,
++	};
++	unsigned long freq_bitmap;
++	int ret;
++
++	if (!fwnode)
++		return -ENODEV;
++
++	ep = fwnode_graph_get_next_endpoint(fwnode, NULL);
++	if (!ep)
++		return -EINVAL;
++
++	ret = v4l2_fwnode_endpoint_alloc_parse(ep, &bus_cfg);
++	fwnode_handle_put(ep);
++	if (ret)
++		return ret;
++
++	s5kgm1->lanes = bus_cfg.bus.mipi_csi2.num_data_lanes;
++	if (s5kgm1->lanes != 2 && s5kgm1->lanes != S5KGM1_DATA_LANES) {
++		dev_err(s5kgm1->dev, "Invalid number of data lanes: %u\n",
++			s5kgm1->lanes);
++		ret = -EINVAL;
++		goto endpoint_free;
++	}
++
++	ret = v4l2_link_freq_to_bitmap(s5kgm1->dev, bus_cfg.link_frequencies,
++				       bus_cfg.nr_of_link_frequencies,
++				       s5kgm1_link_freq_menu,
++				       ARRAY_SIZE(s5kgm1_link_freq_menu),
++				       &freq_bitmap);
++
++endpoint_free:
++	v4l2_fwnode_endpoint_free(&bus_cfg);
++
++	return ret;
++}
++
++static int s5kgm1_power_on(struct device *dev)
++{
++	struct v4l2_subdev *sd = dev_get_drvdata(dev);
++	struct s5kgm1 *s5kgm1 = to_s5kgm1(sd);
++	int ret;
++
++	if (s5kgm1->vddd) {
++		ret = regulator_enable(s5kgm1->vddd);
++		if (ret)
++			return ret;
++
++		usleep_range(USEC_PER_MSEC, 2 * USEC_PER_MSEC);
++	}
++
++	if (s5kgm1->vdda) {
++		ret = regulator_enable(s5kgm1->vdda);
++		if (ret)
++			goto disable_vddd;
++	}
++
++	if (s5kgm1->vddio) {
++		ret = regulator_enable(s5kgm1->vddio);
++		if (ret)
++			goto disable_vdda;
++	}
++
++	if (s5kgm1->afvdd) {
++		ret = regulator_enable(s5kgm1->afvdd);
++		if (ret)
++			goto disable_vddio;
++	}
++
++	ret = clk_prepare_enable(s5kgm1->mclk);
++	if (ret)
++		goto disable_regulators;
++
++	gpiod_set_value_cansleep(s5kgm1->reset_gpio, 0);
++	usleep_range(10 * USEC_PER_MSEC, 15 * USEC_PER_MSEC);
++
++	return 0;
++
++disable_regulators:
++	if (s5kgm1->afvdd)
++		regulator_disable(s5kgm1->afvdd);
++
++disable_vddio:
++	if (s5kgm1->vddio)
++		regulator_disable(s5kgm1->vddio);
++
++disable_vdda:
++	if (s5kgm1->vdda)
++		regulator_disable(s5kgm1->vdda);
++
++disable_vddd:
++	if (s5kgm1->vddd) {
++		usleep_range(USEC_PER_MSEC, 2 * USEC_PER_MSEC);
++		regulator_disable(s5kgm1->vddd);
++	}
++
++	return ret;
++}
++
++static int s5kgm1_power_off(struct device *dev)
++{
++	struct v4l2_subdev *sd = dev_get_drvdata(dev);
++	struct s5kgm1 *s5kgm1 = to_s5kgm1(sd);
++
++	gpiod_set_value_cansleep(s5kgm1->reset_gpio, 1);
++
++	clk_disable_unprepare(s5kgm1->mclk);
++
++	if (s5kgm1->afvdd)
++		regulator_disable(s5kgm1->afvdd);
++
++	if (s5kgm1->vddio)
++		regulator_disable(s5kgm1->vddio);
++
++	if (s5kgm1->vdda)
++		regulator_disable(s5kgm1->vdda);
++
++	if (s5kgm1->vddd) {
++		usleep_range(USEC_PER_MSEC, 2 * USEC_PER_MSEC);
++		regulator_disable(s5kgm1->vddd);
++	}
++
++	return 0;
++}
++
++static int s5kgm1_probe(struct i2c_client *client)
++{
++	struct s5kgm1 *s5kgm1;
++	unsigned long freq;
++	int ret;
++
++	s5kgm1 = devm_kzalloc_obj(&client->dev, *s5kgm1);
++	if (!s5kgm1)
++		return -ENOMEM;
++
++	s5kgm1->dev = &client->dev;
++	v4l2_i2c_subdev_init(&s5kgm1->sd, client, &s5kgm1_subdev_ops);
++
++	s5kgm1->regmap = devm_cci_regmap_init_i2c(client, 16);
++	if (IS_ERR(s5kgm1->regmap))
++		return dev_err_probe(s5kgm1->dev, PTR_ERR(s5kgm1->regmap),
++				     "failed to init CCI\n");
++
++	s5kgm1->mclk = devm_v4l2_sensor_clk_get(s5kgm1->dev, NULL);
++	if (IS_ERR(s5kgm1->mclk))
++		return dev_err_probe(s5kgm1->dev, PTR_ERR(s5kgm1->mclk),
++				     "failed to get MCLK clock\n");
++
++	freq = clk_get_rate(s5kgm1->mclk);
++	if (freq != S5KGM1_MCLK_FREQ_24MHZ)
++		return dev_err_probe(s5kgm1->dev, -EINVAL,
++				     "MCLK clock frequency %lu is not supported\n",
++				     freq);
++
++	ret = s5kgm1_check_hwcfg(s5kgm1);
++	if (ret)
++		return dev_err_probe(s5kgm1->dev, ret,
++				     "failed to check HW configuration\n");
++
++	s5kgm1->reset_gpio = devm_gpiod_get_optional(s5kgm1->dev, "reset",
++						     GPIOD_OUT_HIGH);
++	if (IS_ERR(s5kgm1->reset_gpio))
++		return dev_err_probe(s5kgm1->dev, PTR_ERR(s5kgm1->reset_gpio),
++				     "cannot get reset GPIO\n");
++
++	s5kgm1->afvdd = devm_regulator_get_optional(s5kgm1->dev, "afvdd");
++	if (IS_ERR(s5kgm1->afvdd)) {
++		ret = PTR_ERR(s5kgm1->afvdd);
++		if (ret != -ENODEV) {
++			return dev_err_probe(s5kgm1->dev, ret,
++					"Failed to get 'afvdd' regulator\n");
++		}
++
++		s5kgm1->afvdd = NULL;
++	}
++
++	s5kgm1->vdda = devm_regulator_get_optional(s5kgm1->dev, "vdda");
++	if (IS_ERR(s5kgm1->vdda)) {
++		ret = PTR_ERR(s5kgm1->vdda);
++		if (ret != -ENODEV) {
++			return dev_err_probe(s5kgm1->dev, ret,
++					"Failed to get 'vdda' regulator\n");
++		}
++
++		s5kgm1->vdda = NULL;
++	}
++
++	s5kgm1->vddd = devm_regulator_get_optional(s5kgm1->dev, "vddd");
++	if (IS_ERR(s5kgm1->vddd)) {
++		ret = PTR_ERR(s5kgm1->vddd);
++		if (ret != -ENODEV) {
++			return dev_err_probe(s5kgm1->dev, ret,
++					"Failed to get 'vddd' regulator\n");
++		}
++
++		s5kgm1->vddd = NULL;
++	}
++
++	s5kgm1->vddio = devm_regulator_get_optional(s5kgm1->dev, "vddio");
++	if (IS_ERR(s5kgm1->vddio)) {
++		ret = PTR_ERR(s5kgm1->vddio);
++		if (ret != -ENODEV) {
++			return dev_err_probe(s5kgm1->dev, ret,
++					"Failed to get 'vddio' regulator\n");
++		}
++
++		s5kgm1->vddio = NULL;
++	}
++
++	/* The sensor must be powered on to read the CHIP_ID register */
++	ret = s5kgm1_power_on(s5kgm1->dev);
++	if (ret)
++		return ret;
++
++	ret = s5kgm1_identify_sensor(s5kgm1);
++	if (ret) {
++		dev_err_probe(s5kgm1->dev, ret, "failed to find sensor\n");
++		goto power_off;
++	}
++
++	ret = sensor_regs_load(s5kgm1->dev, s5kgm1->regs, S5KGM1_REGS_NUM);
++	if (ret)
++		goto power_off;
++
++	s5kgm1->mode = &s5kgm1_supported_modes[0];
++	ret = s5kgm1_init_controls(s5kgm1);
++	if (ret) {
++		dev_err_probe(s5kgm1->dev, ret, "failed to init controls\n");
++		goto power_off;
++	}
++
++	s5kgm1->sd.state_lock = s5kgm1->ctrl_handler.lock;
++	s5kgm1->sd.internal_ops = &s5kgm1_internal_ops;
++	s5kgm1->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
++	s5kgm1->sd.entity.ops = &s5kgm1_subdev_entity_ops;
++	s5kgm1->sd.entity.function = MEDIA_ENT_F_CAM_SENSOR;
++	s5kgm1->pad.flags = MEDIA_PAD_FL_SOURCE;
++
++	ret = media_entity_pads_init(&s5kgm1->sd.entity, 1, &s5kgm1->pad);
++	if (ret) {
++		dev_err_probe(s5kgm1->dev, ret,
++			      "failed to init media entity pads\n");
++		goto v4l2_ctrl_handler_free;
++	}
++
++	ret = v4l2_subdev_init_finalize(&s5kgm1->sd);
++	if (ret < 0) {
++		dev_err_probe(s5kgm1->dev, ret,
++			      "failed to init media entity pads\n");
++		goto media_entity_cleanup;
++	}
++
++	pm_runtime_set_active(s5kgm1->dev);
++	pm_runtime_enable(s5kgm1->dev);
++
++	ret = v4l2_async_register_subdev_sensor(&s5kgm1->sd);
++	if (ret < 0) {
++		dev_err_probe(s5kgm1->dev, ret,
++			      "failed to register V4L2 subdev\n");
++		goto subdev_cleanup;
++	}
++
++	pm_runtime_set_autosuspend_delay(s5kgm1->dev, 1000);
++	pm_runtime_use_autosuspend(s5kgm1->dev);
++	pm_runtime_idle(s5kgm1->dev);
++
++	return 0;
++
++subdev_cleanup:
++	v4l2_subdev_cleanup(&s5kgm1->sd);
++	pm_runtime_disable(s5kgm1->dev);
++	pm_runtime_set_suspended(s5kgm1->dev);
++
++media_entity_cleanup:
++	media_entity_cleanup(&s5kgm1->sd.entity);
++
++v4l2_ctrl_handler_free:
++	v4l2_ctrl_handler_free(s5kgm1->sd.ctrl_handler);
++
++power_off:
++	s5kgm1_power_off(s5kgm1->dev);
++
++	return ret;
++}
++
++static void s5kgm1_remove(struct i2c_client *client)
++{
++	struct v4l2_subdev *sd = i2c_get_clientdata(client);
++	struct s5kgm1 *s5kgm1 = to_s5kgm1(sd);
++
++	v4l2_async_unregister_subdev(sd);
++	v4l2_subdev_cleanup(sd);
++	media_entity_cleanup(&sd->entity);
++	v4l2_ctrl_handler_free(sd->ctrl_handler);
++	pm_runtime_disable(s5kgm1->dev);
++
++	if (!pm_runtime_status_suspended(s5kgm1->dev)) {
++		s5kgm1_power_off(s5kgm1->dev);
++		pm_runtime_set_suspended(s5kgm1->dev);
++	}
++}
++
++static const struct dev_pm_ops s5kgm1_pm_ops = {
++	SET_RUNTIME_PM_OPS(s5kgm1_power_off, s5kgm1_power_on, NULL)
++};
++
++static const struct of_device_id s5kgm1_of_match[] = {
++	{ .compatible = "samsung,s5kgm1" },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, s5kgm1_of_match);
++
++static struct i2c_driver s5kgm1_i2c_driver = {
++	.driver = {
++		.name = "s5kgm1",
++		.pm = &s5kgm1_pm_ops,
++		.of_match_table = s5kgm1_of_match,
++	},
++	.probe = s5kgm1_probe,
++	.remove = s5kgm1_remove,
++};
++
++module_i2c_driver(s5kgm1_i2c_driver);
++
++MODULE_AUTHOR("Vladimir Zapolskiy <vladimir.zapolskiy@linaro.org>");
++MODULE_DESCRIPTION("Samsung S5KGM1 image sensor driver");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/media/i2c/sensor-regs-fw.h b/drivers/media/i2c/sensor-regs-fw.h
+new file mode 100644
+index 000000000..7a442bf99
+--- /dev/null
++++ b/drivers/media/i2c/sensor-regs-fw.h
+@@ -0,0 +1,94 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Sensor register settings kept in a firmware file
++ *
++ * For sensors whose only known settings sit in a vendor library that cannot
++ * be redistributed: the user extracts them from the phone.
++ *
++ * File: "SREG", number of lists, length of each list (all __le32), followed by
++ * the entries of all lists in order.
++ */
++#ifndef _SENSOR_REGS_FW_H
++#define _SENSOR_REGS_FW_H
++
++#include <linux/device.h>
++#include <linux/firmware.h>
++#include <linux/property.h>
++#include <linux/slab.h>
++#include <linux/unaligned.h>
++#include <media/v4l2-cci.h>
++
++#define SENSOR_REGS_MAX_LISTS	8
++#define SENSOR_REGS_MAX_REGS	8192
++
++struct sensor_regs_entry {
++	__le16 reg;
++	u8 width;	/* bytes */
++	u8 reserved;
++	__le32 val;
++} __packed;
++
++struct sensor_regs_list {
++	const struct cci_reg_sequence *regs;
++	unsigned int num_regs;
++};
++
++static inline int sensor_regs_parse(struct device *dev, const u8 *data, size_t size,
++				    struct sensor_regs_list *list, unsigned int lists)
++{
++	const struct sensor_regs_entry *e;
++	size_t header = 8 + 4 * lists;
++	struct cci_reg_sequence *regs;
++	unsigned int i, total = 0;
++
++	if (size < header || memcmp(data, "SREG", 4) ||
++	    get_unaligned_le32(data + 4) != lists)
++		return -EINVAL;
++	for (i = 0; i < lists; i++) {
++		list[i].num_regs = get_unaligned_le32(data + 8 + 4 * i);
++		if (!list[i].num_regs || list[i].num_regs > SENSOR_REGS_MAX_REGS)
++			return -EINVAL;
++		total += list[i].num_regs;
++	}
++	if (size != header + total * sizeof(*e))
++		return -EINVAL;
++
++	regs = devm_kcalloc(dev, total, sizeof(*regs), GFP_KERNEL);
++	if (!regs)
++		return -ENOMEM;
++	e = (const struct sensor_regs_entry *)(data + header);
++	for (i = 0; i < total; i++, e++) {
++		u16 reg = le16_to_cpu(e->reg);
++
++		if (e->width != 1 && e->width != 2)
++			return -EINVAL;
++		regs[i].reg = e->width == 1 ? CCI_REG8(reg) : CCI_REG16(reg);
++		regs[i].val = le32_to_cpu(e->val);
++	}
++	for (i = 0; i < lists; regs += list[i++].num_regs)
++		list[i].regs = regs;
++	return 0;
++}
++
++/* Loads the file named by the "firmware-name" property */
++static inline int sensor_regs_load(struct device *dev, struct sensor_regs_list *list,
++				   unsigned int lists)
++{
++	const struct firmware *fw;
++	const char *name;
++	int ret;
++
++	if (WARN_ON(lists > SENSOR_REGS_MAX_LISTS))
++		return -EINVAL;
++	ret = device_property_read_string(dev, "firmware-name", &name);
++	if (ret)
++		return dev_err_probe(dev, ret, "no firmware-name\n");
++	ret = request_firmware(&fw, name, dev);
++	if (ret)
++		return dev_err_probe(dev, ret, "no sensor settings %s\n", name);
++	ret = sensor_regs_parse(dev, fw->data, fw->size, list, lists);
++	release_firmware(fw);
++	return ret ? dev_err_probe(dev, ret, "bad sensor settings %s\n", name) : 0;
++}
++
++#endif
+-- 
+2.43.0
+

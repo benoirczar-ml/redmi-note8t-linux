@@ -1,0 +1,10 @@
+[Unit]
+Description=Klawiatura i mysz dla pulpitu na telewizorze
+BindsTo=willow-pulpit.service
+After=willow-pulpit.service
+[Service]
+ExecStart=/usr/local/bin/pulpit-wejscie
+Restart=on-failure
+RestartSec=2
+[Install]
+WantedBy=willow-pulpit.service

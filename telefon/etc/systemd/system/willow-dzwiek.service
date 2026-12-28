@@ -1,0 +1,9 @@
+[Unit]
+Description=Dzwiek telefonu (ADSP i glosnik)
+After=willow-radio.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/willow-dzwiek
+[Install]
+WantedBy=multi-user.target

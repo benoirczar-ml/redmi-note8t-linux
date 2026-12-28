@@ -1,0 +1,23 @@
+#!/bin/bash
+# kam-start glowny|przod|szeroki|glebia|makro [SZERxWYS] : laduje sterowniki i ustawia tor wybranego aparatu do /dev/kamera
+lsmod | grep -q qcom_camss || { modprobe i2c-qcom-cci; for m in dw9719 ov02a10 s5kgm1 ov13855 s5k4h7 qcom-camss; do modprobe $m; done; sleep 4; }
+case ${1:-glowny} in
+ glowny)  N=s5kgm1;  B=0; A=002d; P=0; W=4000x3000;;
+ glebia)  N=ov02a10; B=0; A=003d; P=1; W=1600x1200;;
+ makro)   N=ov02a10; B=1; A=003d; P=1; W=1600x1200;;
+ przod)   N=ov13855; B=1; A=0036; P=2; W=4224x3136;;
+ szeroki) N=s5k4h7;  B=1; A=0010; P=2; W=3264x2448;;
+ *) echo "nie znam: $1"; exit 1;;
+esac
+W=${2:-$W}; M=/dev/media0
+D=$P; [ $P = 2 ] && D=0   # dekodery 2 i 3 nie maja wlasnego VFE, sterownik ich nie wlaczy
+for d in /sys/bus/i2c/devices/*-$A; do readlink -f $d/of_node | grep -q "i2c-bus@$B/" && S="$N $(basename $d)"; done
+media-ctl -d $M -p 2>/dev/null | grep -q "$S" || { echo "brak matrycy $1 ($S)"; exit 1; }
+media-ctl -d $M -r
+media-ctl -d $M -p | grep -A9 "entity.*$S " | grep -q IMMUTABLE || media-ctl -d $M -l "\"$S\":0->\"msm_csiphy$P\":0[1]" || exit 1
+media-ctl -d $M -l "\"msm_csiphy$P\":1->\"msm_csid$D\":0[1],\"msm_csid$D\":1->\"msm_ispif0\":0[1],\"msm_ispif0\":1->\"msm_vfe0_rdi0\":0[1]" || exit 1
+C=$(media-ctl -d $M --get-v4l2 "\"$S\":0" | grep -oE "S[A-Z]+10_1X10"); F=$C/$W
+for e in "\"$S\":0" "\"msm_csiphy$P\":0" "\"msm_csid$D\":0" '"msm_ispif0":0' '"msm_vfe0_rdi0":0'; do media-ctl -d $M -V "$e[fmt:$F]" || exit 1; done
+case $C in SBGGR*) X=pBAA;; SRGGB*) X=pRAA;; SGRBG*) X=pgAA;; *) X=pGAA;; esac
+v4l2-ctl -d /dev/kamera --set-fmt-video=width=${W%x*},height=${W#*x},pixelformat=$X >/dev/null
+echo "$S $F $X $(media-ctl -d $M -e "$S") $(v4l2-ctl -d /dev/kamera --get-fmt-video | grep -iE 'bytes per line' | tr -d '\t ')"

@@ -1,0 +1,6 @@
+[Match]
+Name=wl*
+[Network]
+DHCP=yes
+[DHCPv4]
+ClientIdentifier=mac

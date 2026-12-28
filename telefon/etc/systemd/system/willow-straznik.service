@@ -1,0 +1,10 @@
+[Unit]
+Description=Straznik modemu i WiFi
+After=willow-radio.service
+Wants=willow-radio.service
+[Service]
+ExecStart=/usr/local/sbin/willow-straznik
+Restart=always
+RestartSec=10
+[Install]
+WantedBy=multi-user.target

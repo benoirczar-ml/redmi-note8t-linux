@@ -1,0 +1,165 @@
+From 66494db0ccc3cb8925b3653eda656f2543d9617f Mon Sep 17 00:00:00 2001
+From: benoirczar-ml <266089682+benoirczar-ml@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 18:21:51 +0100
+Subject: [PATCH 29/31] drm/panel: nt36672a: add Xiaomi Redmi Note 8/8T panels
+
+EBBG and Tianma 1080x2340 panels. Tested with the EBBG one as far as DSI
+link state, power cycles and touch go.
+---
+ .../gpu/drm/panel/panel-novatek-nt36672a.c    | 102 +++++++++++++++++-
+ 1 file changed, 99 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/gpu/drm/panel/panel-novatek-nt36672a.c b/drivers/gpu/drm/panel/panel-novatek-nt36672a.c
+index 464d9ce47..08c9d5793 100644
+--- a/drivers/gpu/drm/panel/panel-novatek-nt36672a.c
++++ b/drivers/gpu/drm/panel/panel-novatek-nt36672a.c
+@@ -52,8 +52,14 @@ struct nt36672a_panel_desc {
+ 	unsigned int lanes;
+ 
+ 	void (*send_init_cmds_1)(struct mipi_dsi_multi_context *dsi_ctx);
++	/* after sleep out, before display on */
++	void (*send_wake_cmds)(struct mipi_dsi_multi_context *dsi_ctx);
+ 	void (*send_init_cmds_2)(struct mipi_dsi_multi_context *dsi_ctx);
+ 	void (*send_deinit_cmds)(struct mipi_dsi_multi_context *dsi_ctx);
++
++	unsigned int reset_ms;
++	unsigned int sleep_out_ms;
++	bool prepare_prev_first;
+ };
+ 
+ struct nt36672a_panel {
+@@ -126,9 +132,9 @@ static int nt36672a_panel_power_on(struct nt36672a_panel *pinfo)
+ 	 * FIXME: Try to reduce this 200ms to a lesser value.
+ 	 */
+ 	gpiod_set_value(pinfo->reset_gpio, 1);
+-	msleep(200);
++	msleep(pinfo->desc->reset_ms ?: 200);
+ 	gpiod_set_value(pinfo->reset_gpio, 0);
+-	msleep(200);
++	msleep(pinfo->desc->reset_ms ?: 200);
+ 
+ 	return 0;
+ }
+@@ -147,7 +153,10 @@ static int nt36672a_panel_prepare(struct drm_panel *panel)
+ 	mipi_dsi_dcs_exit_sleep_mode_multi(&dsi_ctx);
+ 
+ 	/* 0x46 = 70 ms delay */
+-	mipi_dsi_msleep(&dsi_ctx, 70);
++	mipi_dsi_msleep(&dsi_ctx, pinfo->desc->sleep_out_ms ?: 70);
++
++	if (pinfo->desc->send_wake_cmds)
++		pinfo->desc->send_wake_cmds(&dsi_ctx);
+ 
+ 	mipi_dsi_dcs_set_display_on_multi(&dsi_ctx);
+ 
+@@ -404,6 +413,90 @@ static const struct nt36672a_panel_desc tianma_fhd_video_panel_desc = {
+ 	.send_deinit_cmds = tianma_fhd_video_send_deinit_cmds,
+ };
+ 
++/* Xiaomi Redmi Note 8/8T: the EBBG and Tianma panels differ in one page */
++static void ginkgo_common_send_init_cmds(struct mipi_dsi_multi_context *dsi_ctx)
++{
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xff, 0x25);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xfb, 0x01);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x18, 0x96);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x05, 0x04);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xff, 0x20);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xfb, 0x01);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x78, 0x01);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xff, 0x24);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xfb, 0x01);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x82, 0x13);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x84, 0x31);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x88, 0x13);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x8a, 0x31);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x8e, 0xe4);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x8f, 0x01);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x90, 0x80);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xff, 0x26);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xfb, 0x01);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xa9, 0x12);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xaa, 0x10);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xae, 0x8a);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xff, 0x10);
++}
++
++static void ginkgo_ebbg_send_init_cmds(struct mipi_dsi_multi_context *dsi_ctx)
++{
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xff, 0x23);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xfb, 0x01);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x07, 0x20);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x08, 0x04);
++	ginkgo_common_send_init_cmds(dsi_ctx);
++}
++
++static void ginkgo_send_wake_cmds(struct mipi_dsi_multi_context *dsi_ctx)
++{
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xb0, 0x01);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x35, 0x00);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x68, 0x04, 0x03);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x51, 0xb8);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x53, 0x2c);
++	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x55, 0x00);
++}
++
++static const struct drm_display_mode ginkgo_mode = {
++	.clock		= (1080 + 90 + 2 + 120) * (2340 + 10 + 3 + 8) * 60 / 1000,
++
++	.hdisplay	= 1080,
++	.hsync_start	= 1080 + 90,
++	.hsync_end	= 1080 + 90 + 2,
++	.htotal		= 1080 + 90 + 2 + 120,
++
++	.vdisplay	= 2340,
++	.vsync_start	= 2340 + 10,
++	.vsync_end	= 2340 + 10 + 3,
++	.vtotal		= 2340 + 10 + 3 + 8,
++
++	.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
++};
++
++#define GINKGO_PANEL_DESC(_init)					\
++	.display_mode = &ginkgo_mode,					\
++	.width_mm = 67,							\
++	.height_mm = 145,						\
++	.mode_flags = MIPI_DSI_MODE_LPM | MIPI_DSI_MODE_VIDEO |		\
++		      MIPI_DSI_CLOCK_NON_CONTINUOUS,			\
++	.format = MIPI_DSI_FMT_RGB888,					\
++	.lanes = 4,							\
++	.send_init_cmds_1 = _init,					\
++	.send_wake_cmds = ginkgo_send_wake_cmds,			\
++	.reset_ms = 10,							\
++	.sleep_out_ms = 80,						\
++	.prepare_prev_first = true
++
++static const struct nt36672a_panel_desc ginkgo_ebbg_panel_desc = {
++	GINKGO_PANEL_DESC(ginkgo_ebbg_send_init_cmds),
++};
++
++static const struct nt36672a_panel_desc ginkgo_tianma_panel_desc = {
++	GINKGO_PANEL_DESC(ginkgo_common_send_init_cmds),
++};
++
+ static int nt36672a_panel_add(struct nt36672a_panel *pinfo)
+ {
+ 	struct device *dev = &pinfo->link->dev;
+@@ -428,6 +521,7 @@ static int nt36672a_panel_add(struct nt36672a_panel *pinfo)
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "Failed to get backlight\n");
+ 
++	pinfo->base.prepare_prev_first = pinfo->desc->prepare_prev_first;
+ 	drm_panel_add(&pinfo->base);
+ 
+ 	return 0;
+@@ -481,6 +575,8 @@ static void nt36672a_panel_remove(struct mipi_dsi_device *dsi)
+ 
+ static const struct of_device_id tianma_fhd_video_of_match[] = {
+ 	{ .compatible = "tianma,fhd-video", .data = &tianma_fhd_video_panel_desc },
++	{ .compatible = "xiaomi,ginkgo-nt36672a-ebbg", .data = &ginkgo_ebbg_panel_desc },
++	{ .compatible = "xiaomi,ginkgo-nt36672a-tianma", .data = &ginkgo_tianma_panel_desc },
+ 	{ },
+ };
+ MODULE_DEVICE_TABLE(of, tianma_fhd_video_of_match);
+-- 
+2.43.0
+

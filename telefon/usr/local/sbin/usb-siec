@@ -1,0 +1,21 @@
+#!/bin/sh
+# Siec po USB: telefon 192.168.7.2, laptop dostaje adres z DHCP
+# usb-siec : zaklada urzadzenie; usb-siec podepnij : laczy je z portem (wola je regula udev, gdy port przechodzi w tryb urzadzenia)
+G=/sys/kernel/config/usb_gadget/g1
+podepnij() {
+  U=$(ls /sys/class/udc | head -1); [ -n "$U" ] && [ -e $G/UDC ] || return 0
+  [ "$(cat $G/UDC)" = "$U" ] && [ "$(cat /sys/class/udc/$U/function 2>/dev/null)" = g1 ] && return 0
+  echo "" > $G/UDC 2>/dev/null; echo "$U" > $G/UDC
+}
+[ "$1" = podepnij ] && { podepnij; exit 0; }
+mountpoint -q /sys/kernel/config || mount -t configfs none /sys/kernel/config
+if [ ! -d $G ]; then
+mkdir -p $G && cd $G
+echo 0x1d6b > idVendor; echo 0x0104 > idProduct
+mkdir -p strings/0x409 configs/c.1/strings/0x409 functions/ncm.usb0 functions/acm.gs0
+echo willow > strings/0x409/serialnumber; echo Linux > strings/0x409/manufacturer; echo "Redmi Note 8T Linux" > strings/0x409/product
+echo 02:52:4e:38:54:01 > functions/ncm.usb0/host_addr; echo 02:52:4e:38:54:02 > functions/ncm.usb0/dev_addr
+echo NCM > configs/c.1/strings/0x409/configuration
+ln -s functions/ncm.usb0 configs/c.1/; ln -s functions/acm.gs0 configs/c.1/
+fi
+podepnij; exit 0

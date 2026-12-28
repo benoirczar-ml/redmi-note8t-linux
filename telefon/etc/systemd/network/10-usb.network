@@ -1,0 +1,11 @@
+[Match]
+MACAddress=02:52:4e:38:54:02
+[Network]
+Address=192.168.7.2/24
+DHCPServer=yes
+ConfigureWithoutCarrier=yes
+[DHCPServer]
+PoolOffset=10
+PoolSize=5
+EmitDNS=no
+EmitRouter=no

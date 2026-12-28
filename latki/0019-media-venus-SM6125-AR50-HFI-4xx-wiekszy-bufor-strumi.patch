@@ -1,0 +1,106 @@
+From 8e55da8f66cdd43659400ef17afd1a3a77281065 Mon Sep 17 00:00:00 2001
+From: benoirczar-ml <266089682+benoirczar-ml@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 00:51:51 +0100
+Subject: [PATCH 19/31] media: venus: SM6125 (AR50, HFI 4xx), wiekszy bufor
+ strumienia dla kodera
+
+---
+ drivers/media/platform/qcom/venus/core.c    | 40 +++++++++++++++++++++
+ drivers/media/platform/qcom/venus/core.h    |  2 +-
+ drivers/media/platform/qcom/venus/helpers.c |  8 +++--
+ 3 files changed, 47 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/venus/core.c b/drivers/media/platform/qcom/venus/core.c
+index ad10d9746..9bbc7d4ab 100644
+--- a/drivers/media/platform/qcom/venus/core.c
++++ b/drivers/media/platform/qcom/venus/core.c
+@@ -1055,6 +1055,45 @@ static const struct venus_resources sc7180_res = {
+ 	.enc_nodename = "video-encoder",
+ };
+ 
++static const struct freq_tbl sm6125_freq_table[] = {
++	{  0, 410000000 },
++	{  0, 380000000 },
++	{  0, 300000000 },
++	{  0, 240000000 },
++	{  0, 133333333 },
++};
++
++static const struct venus_resources sm6125_res = {
++	.freq_tbl = sm6125_freq_table,
++	.freq_tbl_size = ARRAY_SIZE(sm6125_freq_table),
++	.bw_tbl_enc = sc7180_bw_table_enc,
++	.bw_tbl_enc_size = ARRAY_SIZE(sc7180_bw_table_enc),
++	.bw_tbl_dec = sc7180_bw_table_dec,
++	.bw_tbl_dec_size = ARRAY_SIZE(sc7180_bw_table_dec),
++	.clks = { "core", "throttle", "axi0", "iface", "bus" },
++	.clks_num = 5,
++	.vcodec0_clks = { "vcodec0_core", "vcodec0_bus" },
++	.vcodec_clks_num = 2,
++	.vcodec_pmdomains = (const char *[]) { "venus", "vcodec0" },
++	.vcodec_pmdomains_num = 2,
++	.opp_pmdomain = (const char *[]) { "cx" },
++	.opp_pmdomain_num = 1,
++	.vcodec_num = 1,
++	.hfi_version = HFI_VERSION_4XX,
++	.vpu_version = VPU_VERSION_AR50,
++	.vmem_id = VIDC_RESOURCE_NONE,
++	.vmem_size = 0,
++	.vmem_addr = 0,
++	.dma_mask = 0xe0000000 - 1,
++	.cp_start = 0,
++	.cp_size = 0x70800000,
++	.cp_nonpixel_start = 0x1000000,
++	.cp_nonpixel_size = 0x24800000,
++	.fwname = "qcom/sm6125/venus.mdt",
++	.dec_nodename = "video-decoder",
++	.enc_nodename = "video-encoder",
++};
++
+ #if (!IS_ENABLED(CONFIG_VIDEO_QCOM_IRIS))
+ static const struct freq_tbl sm8250_freq_table[] = {
+ 	{ 0, 444000000 },
+@@ -1240,6 +1279,7 @@ static const struct of_device_id venus_dt_match[] = {
+ #endif
+ 	{ .compatible = "qcom,sc7180-venus", .data = &sc7180_res, },
+ 	{ .compatible = "qcom,sdm660-venus", .data = &sdm660_res, },
++	{ .compatible = "qcom,sm6125-venus", .data = &sm6125_res, },
+ 	{ .compatible = "qcom,sdm845-venus", .data = &sdm845_res, },
+ 	{ .compatible = "qcom,sdm845-venus-v2", .data = &sdm845_res_v2, },
+ #if (!IS_ENABLED(CONFIG_VIDEO_QCOM_IRIS))
+diff --git a/drivers/media/platform/qcom/venus/core.h b/drivers/media/platform/qcom/venus/core.h
+index 93fa77f05..d4d761ec9 100644
+--- a/drivers/media/platform/qcom/venus/core.h
++++ b/drivers/media/platform/qcom/venus/core.h
+@@ -24,7 +24,7 @@
+ #define VDBGH	"VenusHigh: "
+ #define VDBGFW	"VenusFW  : "
+ 
+-#define VIDC_CLKS_NUM_MAX		4
++#define VIDC_CLKS_NUM_MAX		5
+ #define VIDC_VCODEC_CLKS_NUM_MAX	2
+ #define VIDC_RESETS_NUM_MAX		2
+ #define VIDC_MAX_HIER_CODING_LAYER 6
+diff --git a/drivers/media/platform/qcom/venus/helpers.c b/drivers/media/platform/qcom/venus/helpers.c
+index 59eee3dd9..ce226ca7b 100644
+--- a/drivers/media/platform/qcom/venus/helpers.c
++++ b/drivers/media/platform/qcom/venus/helpers.c
+@@ -1106,9 +1106,13 @@ u32 venus_helper_get_framesz(u32 v4l2_fmt, u32 width, u32 height)
+ 	}
+ 
+ 	if (compressed) {
+-		sz = ALIGN(height, 32) * ALIGN(width, 32) * 3 / 2 / 2;
++		/*
++		 * The SM6125 encoder firmware rejects bitstream buffers which
++		 * are not larger than width * height.
++		 */
++		sz = ALIGN(height, 32) * ALIGN(width, 32) * 3 / 2;
+ 		if (width < 1280 || height < 720)
+-			sz *= 8;
++			sz *= 4;
+ 		return ALIGN(sz, SZ_4K);
+ 	}
+ 
+-- 
+2.43.0
+

@@ -1,0 +1,39 @@
+#!/usr/bin/env python3
+# internet-sim start [sekundy] [linia] [APN] - polaczenie z internetem przez SIM; trasa domyslna zostaje na WiFi
+# (ruch przez SIM tylko dla programow zwiazanych z interfejsem rmnet0, np. curl --interface rmnet0)
+import sys,socket,os,signal; sys.path.insert(0,'/usr/local/lib/willow')
+from qmi import *
+sek=float(sys.argv[1]) if len(sys.argv)>1 else 60; lin=int(sys.argv[2]) if len(sys.argv)>2 else 1; apn=sys.argv[3] if len(sys.argv)>3 else 'plus'
+u=lambda v:struct.pack('<I',v); sh=lambda c:subprocess.run(c,shell=True,capture_output=True,text=True)
+signal.signal(signal.SIGTERM,lambda *a:sys.exit(0))
+ep=u(4)+u(1)
+E=lambda n:int(open('/sys/bus/platform/devices/5840000.ipa/modem/%s_endpoint_id'%n).read())
+rx,tx=E('rx'),E('tx'); o=subprocess.run(['qmicli','-d','qrtr://0','--dpm-open-port=hw-data-ep-type=embedded,hw-data-ep-iface-number=1,hw-data-rx-id=%d,hw-data-tx-id=%d'%(tx,rx)],capture_output=True,text=True)
+print('kanaly rx',rx,'tx',tx,(o.stdout+o.stderr).strip(),flush=True)
+a=Q(26); r=a(0x20,T(0x10,b'\0')+T(0x11,u(2))+T(0x12,u(8))+T(0x13,u(8))+T(0x15,u(10))+T(0x16,u(8192))+T(0x17,ep))
+print('format',r['w'],{hex(k):struct.unpack('<I',v)[0] for k,v in r.items() if k in(0x11,0x12,0x13,0x15,0x16)})
+sh('ip link set rmnet_ipa0 up'); sh('ip link del rmnet0')
+x=sh('qmicli -d qrtr://0 --link-add="iface=rmnet_ipa0,prefix=rmnet,mux-id=1,flags=ingress-map-cksumv4|egress-map-cksumv4"'); print((x.stdout+x.stderr).strip())
+IF=[l.split(':')[1].split('@')[0].strip() for l in sh('ip -o link').stdout.splitlines() if '@rmnet_ipa0' in l]; print('interfejs',IF); IF=IF[0]
+d=Q(1); print('kanal',d(0xa2,T(0x10,ep)+T(0x11,b'\1')+T(0x13,u(1)))['w'],'linia',d(0xaf,T(1,u(lin+1)))['w'],'ipv4',d(0x4d,T(1,b'\4'))['w'],flush=True)
+r=d(0x20,T(0x14,apn.encode())+T(0x19,b'\4'),60); print('polaczenie',r['w'],{hex(k):v.hex() for k,v in r.items() if k in(0x10,0x11)},flush=True)
+if 1 not in r or r['w'][0]: sys.exit(1)
+h=r[1]
+try:
+    c=d(0x2d,T(0x10,u(0xa310))); ip=lambda k:socket.inet_ntoa(c[k][::-1]) if k in c else None
+    I,M,B=ip(0x1e),ip(0x21),ip(0x15); mtu=struct.unpack('<I',c[0x29])[0] if 0x29 in c else 1500
+    print('adres przydzielony',bool(I),'dns',B,'mtu',mtu)
+    p=bin(int.from_bytes(c[0x21],'little')).count('1')
+    mtu=min(mtu,1488)
+    for k in ('ip addr flush dev %s'%IF,'ip link set %s mtu %d'%(IF,mtu),'ip link set %s up'%IF,'ip addr add %s/%d dev %s'%(I,p,IF),
+              'ip route add default dev %s metric 9000'%IF):
+        x=sh(k)
+        if x.returncode: print(k.split()[1],x.stderr.strip())
+    open('/run/internet-sim.dns','w').write(B or '')
+    print('GOTOWE',IF,flush=True); time.sleep(sek)
+finally:
+    try:
+        z=d(0x24,T(1,u(0xff))); print('licznik modemu',z['w'],{n:int.from_bytes(z[k],'little') for k,n in ((0x10,'wyslane'),(0x11,'odebrane'),(0x12,'bledy_tx'),(0x13,'bledy_rx'),(0x19,'bajty_tx'),(0x1a,'bajty_rx')) if k in z},flush=True)
+    except Exception as e: print('licznik',e)
+    print('rozlaczenie',d(0x21,T(1,h))['w']); 
+    sh('ip link set %s down'%IF)

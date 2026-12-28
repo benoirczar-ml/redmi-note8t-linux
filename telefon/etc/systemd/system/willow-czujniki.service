@@ -1,0 +1,14 @@
+[Unit]
+Description=Konfiguracja czujnikow dla ADSP (FastRPC)
+After=willow-dzwiek.service
+Requires=willow-dzwiek.service
+[Service]
+ExecStartPre=/bin/sh -c 'for i in $(seq 40); do [ -e /dev/fastrpc-adsp ] && exit 0; sleep .5; done; exit 1'
+ExecStart=/usr/local/bin/hexagonrpcd -f /dev/fastrpc-adsp -d adsp -s -R /usr/share/qcom/sm6125/Xiaomi/willow
+# czujniki probuja zapisac rejestr na nowo; demon tylko czyta, wiec narzeka przy kazdym pliku
+StandardOutput=null
+StandardError=null
+Restart=always
+RestartSec=3
+[Install]
+WantedBy=multi-user.target

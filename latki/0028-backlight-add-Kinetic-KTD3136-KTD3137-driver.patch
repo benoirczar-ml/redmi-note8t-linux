@@ -1,0 +1,213 @@
+From e1f5a445266fb716cb545e468403804e818c12f2 Mon Sep 17 00:00:00 2001
+From: benoirczar-ml <266089682+benoirczar-ml@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 18:21:50 +0100
+Subject: [PATCH 28/31] backlight: add Kinetic KTD3136/KTD3137 driver
+
+Also drives the TI LM3697 that some Redmi Note 8 boards carry instead.
+Register values come from the GPL vendor driver; switching the PWM pin off
+is taken from the xiaomi-ginkgo-mainline project.
+
+Not tested on hardware yet.
+---
+ drivers/video/backlight/Kconfig      |   9 ++
+ drivers/video/backlight/Makefile     |   1 +
+ drivers/video/backlight/ktd3137_bl.c | 155 +++++++++++++++++++++++++++
+ 3 files changed, 165 insertions(+)
+ create mode 100644 drivers/video/backlight/ktd3137_bl.c
+
+diff --git a/drivers/video/backlight/Kconfig b/drivers/video/backlight/Kconfig
+index dbf4ca23a..240b63c71 100644
+--- a/drivers/video/backlight/Kconfig
++++ b/drivers/video/backlight/Kconfig
+@@ -199,6 +199,15 @@ config BACKLIGHT_KTD2801
+ 	  Say Y to enable the backlight driver for the Kinetic KTD2801 1-wire
+ 	  GPIO-controlled backlight found in Samsung Galaxy Core Prime VE LTE.
+ 
++config BACKLIGHT_KTD3137
++	tristate "Backlight Driver for Kinetic KTD3136 and KTD3137"
++	depends on I2C
++	select REGMAP_I2C
++	help
++	  Say Y to enable the backlight driver for the Kinetic KTD3136 and
++	  KTD3137, and for the TI LM3697 used in their place. Found in the
++	  Xiaomi Redmi Note 8 and 8T.
++
+ config BACKLIGHT_KTZ8866
+ 	tristate "Backlight Driver for Kinetic KTZ8866"
+ 	depends on I2C
+diff --git a/drivers/video/backlight/Makefile b/drivers/video/backlight/Makefile
+index 34469711c..8c9a93fda 100644
+--- a/drivers/video/backlight/Makefile
++++ b/drivers/video/backlight/Makefile
+@@ -38,6 +38,7 @@ obj-$(CONFIG_BACKLIGHT_HP700)		+= jornada720_bl.o
+ obj-$(CONFIG_BACKLIGHT_IPAQ_MICRO)	+= ipaq_micro_bl.o
+ obj-$(CONFIG_BACKLIGHT_KTD253)		+= ktd253-backlight.o
+ obj-$(CONFIG_BACKLIGHT_KTD2801)		+= ktd2801-backlight.o
++obj-$(CONFIG_BACKLIGHT_KTD3137)		+= ktd3137_bl.o
+ obj-$(CONFIG_BACKLIGHT_KTZ8866)		+= ktz8866.o
+ obj-$(CONFIG_BACKLIGHT_LM3509)		+= lm3509_bl.o
+ obj-$(CONFIG_BACKLIGHT_LM3533)		+= lm3533_bl.o
+diff --git a/drivers/video/backlight/ktd3137_bl.c b/drivers/video/backlight/ktd3137_bl.c
+new file mode 100644
+index 000000000..b79218282
+--- /dev/null
++++ b/drivers/video/backlight/ktd3137_bl.c
+@@ -0,0 +1,155 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Kinetic KTD3136/KTD3137 LED backlight, and the TI LM3697 fitted instead of
++ * it on some boards at the same address. The chip is told apart by its ID.
++ */
++#include <linux/backlight.h>
++#include <linux/bitfield.h>
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/module.h>
++#include <linux/regmap.h>
++
++#define KTD_DEV_ID		0x00
++#define  KTD_ID			0x18
++#define KTD_MODE		0x02
++#define  KTD_MODE_CURRENT	GENMASK(7, 3)
++#define  KTD_MODE_EN		BIT(0)
++#define KTD_CONTROL		0x03
++#define  KTD_LINEAR		BIT(1)
++#define KTD_RATIO_LSB		0x04
++#define KTD_RATIO_MSB		0x05
++#define KTD_PWM			0x06
++#define  KTD_PWM_I2C_ONLY	0x9b	/* bit 7 cuts off the PWM pin */
++#define KTD_CURRENT		0x19	/* what the vendor uses on every panel */
++
++#define LM_BRIGHTNESS_LSB	0x22
++#define LM_BRIGHTNESS_MSB	0x23
++#define LM_ENABLE		0x24
++#define  LM_ENABLE_BANK_B	BIT(1)
++
++#define BL_MAX			2047
++#define BL_DEFAULT		1024
++
++struct ktd3137 {
++	struct regmap *regmap;
++	bool lm3697, on;
++};
++
++static const struct reg_sequence lm3697_init[] = {
++	{ 0x10, 0x03 }, { 0x13, 0x01 }, { 0x16, 0x00 }, { 0x17, 0x19 },
++	{ 0x18, 0x19 }, { 0x19, 0x03 }, { 0x1a, 0x0c }, { 0x1c, 0x0f },
++};
++
++static int ktd3137_level(struct ktd3137 *k, int level)
++{
++	u8 val[2] = { level & 7, level >> 3 };	/* low bits latch with the high ones */
++
++	return regmap_bulk_write(k->regmap, k->lm3697 ? LM_BRIGHTNESS_LSB : KTD_RATIO_LSB, val, 2);
++}
++
++static int ktd3137_power(struct ktd3137 *k, bool on)
++{
++	if (k->lm3697)
++		return regmap_write(k->regmap, LM_ENABLE, on ? LM_ENABLE_BANK_B : 0);
++	return regmap_write(k->regmap, KTD_MODE,
++			    FIELD_PREP(KTD_MODE_CURRENT, KTD_CURRENT) | (on ? KTD_MODE_EN : 0));
++}
++
++static int ktd3137_update(struct backlight_device *bl)
++{
++	struct ktd3137 *k = bl_get_data(bl);
++	int level = backlight_get_brightness(bl), ret = 0;
++
++	if (level)
++		ret = ktd3137_level(k, level);
++	if (!ret && k->on != !!level) {
++		ret = ktd3137_power(k, level);
++		if (!ret)
++			k->on = level;
++	}
++	return ret;
++}
++
++static const struct backlight_ops ktd3137_ops = {
++	.options = BL_CORE_SUSPENDRESUME,
++	.update_status = ktd3137_update,
++};
++
++static int ktd3137_probe(struct i2c_client *client)
++{
++	static const struct regmap_config cfg = {
++		.reg_bits = 8, .val_bits = 8, .max_register = 0xb4,
++	};
++	struct backlight_properties props = {
++		.type = BACKLIGHT_RAW, .scale = BACKLIGHT_SCALE_LINEAR, .max_brightness = BL_MAX,
++	};
++	struct device *dev = &client->dev;
++	struct backlight_device *bl;
++	struct gpio_desc *enable;
++	struct ktd3137 *k;
++	unsigned int id;
++	u32 def = BL_DEFAULT;
++	int ret;
++
++	k = devm_kzalloc(dev, sizeof(*k), GFP_KERNEL);
++	if (!k)
++		return -ENOMEM;
++	k->regmap = devm_regmap_init_i2c(client, &cfg);
++	if (IS_ERR(k->regmap))
++		return dev_err_probe(dev, PTR_ERR(k->regmap), "regmap\n");
++	enable = devm_gpiod_get_optional(dev, "enable", GPIOD_OUT_HIGH);
++	if (IS_ERR(enable))
++		return dev_err_probe(dev, PTR_ERR(enable), "enable gpio\n");
++	usleep_range(2000, 3000);
++
++	ret = regmap_read(k->regmap, KTD_DEV_ID, &id);
++	if (ret)
++		return dev_err_probe(dev, ret, "chip does not answer\n");
++	k->lm3697 = id != KTD_ID;
++	if (k->lm3697)
++		ret = regmap_multi_reg_write(k->regmap, lm3697_init, ARRAY_SIZE(lm3697_init));
++	else
++		ret = regmap_write(k->regmap, KTD_PWM, KTD_PWM_I2C_ONLY) ?:
++		      regmap_set_bits(k->regmap, KTD_CONTROL, KTD_LINEAR);
++	if (ret)
++		return dev_err_probe(dev, ret, "chip setup\n");
++	dev_info(dev, "%s, id %#x\n", k->lm3697 ? "LM3697" : "KTD3137", id);
++
++	device_property_read_u32(dev, "default-brightness", &def);
++	props.brightness = min(def, BL_MAX);
++	bl = devm_backlight_device_register(dev, "ktd3137", dev, k, &ktd3137_ops, &props);
++	if (IS_ERR(bl))
++		return dev_err_probe(dev, PTR_ERR(bl), "register\n");
++	i2c_set_clientdata(client, bl);
++	return backlight_update_status(bl);
++}
++
++static void ktd3137_remove(struct i2c_client *client)
++{
++	struct backlight_device *bl = i2c_get_clientdata(client);
++
++	ktd3137_power(bl_get_data(bl), false);
++}
++
++static const struct of_device_id ktd3137_of_match[] = {
++	{ .compatible = "kinetic,ktd3136" },
++	{ .compatible = "kinetic,ktd3137" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, ktd3137_of_match);
++
++static const struct i2c_device_id ktd3137_id[] = { { .name = "ktd3136" }, { .name = "ktd3137" }, { } };
++MODULE_DEVICE_TABLE(i2c, ktd3137_id);
++
++static struct i2c_driver ktd3137_driver = {
++	.driver = { .name = "ktd3137", .of_match_table = ktd3137_of_match },
++	.probe = ktd3137_probe,
++	.remove = ktd3137_remove,
++	.id_table = ktd3137_id,
++};
++module_i2c_driver(ktd3137_driver);
++
++MODULE_DESCRIPTION("Kinetic KTD3136/KTD3137 and TI LM3697 backlight");
++MODULE_LICENSE("GPL");
+-- 
+2.43.0
+

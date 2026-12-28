@@ -1,0 +1,9 @@
+#!/bin/bash
+# uruchamia procesor dzwieku (ADSP) i kieruje MultiMedia1 na glosnik
+for r in /sys/class/remoteproc/*; do [ "$(cat $r/name)" = adsp ] && P=$r; done
+[ -n "$P" ] || { echo "brak ADSP"; exit 1; }
+[ "$(cat $P/state)" = running ] || echo start > $P/state
+for i in $(seq 40); do grep -q R8T /proc/asound/cards 2>/dev/null && break; sleep .5; done
+grep -q R8T /proc/asound/cards || { echo "karta dzwiekowa nie wstala"; exit 1; }
+/usr/local/bin/dzwiek glosnik && /usr/local/bin/dzwiek mik-dolny || exit 1
+echo "ADSP: $(cat $P/state), glosnik gotowy"

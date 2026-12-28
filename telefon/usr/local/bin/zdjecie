@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""zdjecie glowny|przod|szeroki|makro|glebia [plik.jpg] [--klatek N] [--poz 0..1023] [--poziom] [--obrot 0|90|180|270] [--surowe plik]
+Sam dobiera ekspozycje, ostrosc (glowny, makro) i kolory, usrednia klatki i zapisuje JPEG.
+Polozenie telefonu bierze z akcelerometru (lezacy plasko = pion); --poziom wymusza zdjecie poziome, --obrot dokreca dodatkowo w prawo."""
+import argparse, ctypes, fcntl, glob, os, re, struct, subprocess, sys, time
+import numpy as np
+from PIL import Image, ImageFilter
+
+# wzor koloru, szerokosc, wysokosc, jednostka wzmocnienia, najw. sensowne wzmocnienie, silniczek, korekta winiety
+APARATY = {
+    'glowny':  dict(w=4000, h=3000, g1=1,  gmax=16,   vcm='1-000c', win=.35),
+    'przod':   dict(w=4224, h=3136, g1=1,  gmax=15,   vcm=None, win=.5),
+    'szeroki': dict(w=3264, h=2448, g1=1,  gmax=16,   vcm=None, win=.7),
+    'makro':   dict(w=1600, h=1200, g1=16, gmax=0xf8, vcm='2-000c', win=.4),
+    'glebia':  dict(w=1600, h=1200, g1=16, gmax=0xf8, vcm=None, win=.4),
+}
+CZARNY = 64.0
+EXP, VBL, GAIN, FOCUS = 0x00980911, 0x009e0901, 0x009e0903, 0x009a090a
+
+
+class Sub:
+    """podurzadzenie v4l2: ustawianie i zakresy parametrow"""
+    def __init__(s, dev): s.fd = os.open(dev, os.O_RDWR)
+
+    def set(s, cid, val):
+        b = bytearray(struct.pack('=Ii', cid, int(val)))
+        fcntl.ioctl(s.fd, 0xC008561C, b)
+
+    def zakres(s, cid):
+        b = bytearray(68); struct.pack_into('=I', b, 0, cid)
+        fcntl.ioctl(s.fd, 0xC0445624, b)
+        return struct.unpack_from('=iiii', b, 40)      # min max krok domyslna
+
+
+class Strumien:
+    def __init__(s, krok, h):
+        s.krok, s.h = krok, h
+        s.p = subprocess.Popen(['v4l2-ctl', '-d', '/dev/kamera', '--stream-mmap=3', '--stream-count=0', '--stream-to=-'],
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+        try: fcntl.fcntl(s.p.stdout.fileno(), 1031, 1 << 20)
+        except OSError: pass
+
+    def klatka(s, pomin=0):
+        for _ in range(pomin + 1):
+            b = bytearray(s.krok * s.h); m = memoryview(b); k = 0
+            while k < len(b):
+                n = s.p.stdout.readinto(m[k:])
+                if not n: sys.exit('aparat nie daje obrazu (dmesg | tail)')
+                k += n
+        return np.frombuffer(b, np.uint8).reshape(s.h, s.krok)
+
+    def stop(s):
+        s.p.stdout.close(); s.p.terminate(); s.p.wait()
+
+
+def bledy_pamieci():
+    return subprocess.run(['dmesg'], capture_output=True, text=True, errors='replace').stdout.count('cbfrsynra=0x42')
+
+
+def start(krok, h):
+    """czasem po zmianie matrycy VFE zaczyna ze starym rozmiarem i pisze poza bufor (IOMMU to blokuje): wtedy od nowa"""
+    for i in range(4):
+        b = bledy_pamieci(); st = Strumien(krok, h); st.klatka(3)
+        if bledy_pamieci() == b: return st
+        st.stop(); print('zly start strumienia, powtarzam', file=sys.stderr); time.sleep(1.5)
+    sys.exit('aparat nie daje poprawnego obrazu')
+
+
+def bity8(f, w): return f[:, np.arange(f.shape[1]) % 5 != 4][:, :w]           # 8 starszych bitow
+
+
+def pelne(f, w):
+    f = f[:, :w * 5 // 4].reshape(f.shape[0], -1, 5); lo = f[:, :, 4].astype(np.uint16)
+    o = f[:, :, :4].astype(np.uint16) << 2
+    for i in range(4): o[:, :, i] |= (lo >> (2 * i)) & 3
+    return o.reshape(f.shape[0], w)
+
+
+def jasnosc(f, w):
+    """srednia liniowa 0..1 (srodek wazy wiecej) i udzial przepalonych"""
+    g = f[::8, ::5].astype(np.float32); g = np.clip((g + f[1::8, ::5]) / 2 - CZARNY / 4, 0, None) / (255 - CZARNY / 4)
+    h, s = g.shape; sr = g[h // 4:3 * h // 4, s // 4:3 * s // 4]
+    return .5 * float(np.minimum(g, .9).mean()) + .5 * float(np.minimum(sr, .9).mean()), float((g > .93).mean())
+
+
+def krawedzie(f, w):
+    h = f.shape[0]; g = bity8(f[h // 4 // 8 * 8:3 * h // 4 // 8 * 8], w)[:, w // 4 // 8 * 8:3 * w // 4 // 8 * 8].astype(np.float32)
+    a, b = g.shape; k = 4 if w < 2000 else 8
+    g = g[:a // k * k, :b // k * k].reshape(a // k, k, b // k, k).mean((1, 3))
+    return g[:, 1:] - g[:, :-1], g[1:] - g[:-1], max(float(g.mean()) - 16, 1)
+
+
+def ostrosc(klatki, w):
+    """kontrast wspolny dla kolejnych klatek: szum w kazdej jest inny, wiec sie znosi"""
+    k = [krawedzie(f, w) for f in klatki]
+    return float(np.mean([(a[0] * b[0]).mean() + (a[1] * b[1]).mean() for a, b in zip(k, k[1:])])) / k[0][2] ** 2 * 1e4
+
+
+def demozaika(r, wzor):
+    """rozklad na RGB (Malvar 2004), r: liniowe float32"""
+    p = np.pad(r, 2, mode='reflect'); H, W = r.shape
+    q = lambda y, x: p[2 + y:2 + y + H, 2 + x:2 + x + W]
+    krzyz = q(-1, 0) + q(1, 0) + q(0, -1) + q(0, 1); dal = q(-2, 0) + q(2, 0) + q(0, -2) + q(0, 2)
+    skos = q(-1, -1) + q(-1, 1) + q(1, -1) + q(1, 1); S = q(0, 0)
+    g_na_rb = (4 * S + 2 * krzyz - dal) / 8
+    poz = (5 * S + 4 * (q(0, -1) + q(0, 1)) - (q(0, -2) + q(0, 2)) - skos + .5 * (q(-2, 0) + q(2, 0))) / 8
+    pio = (5 * S + 4 * (q(-1, 0) + q(1, 0)) - (q(-2, 0) + q(2, 0)) - skos + .5 * (q(0, -2) + q(0, 2))) / 8
+    prz = (6 * S + 2 * skos - 1.5 * dal) / 8
+    ix = {}; [ix.setdefault(c, []).append((i // 2, i % 2)) for i, c in enumerate(wzor)]
+    (ry, rx), (by, bx) = ix['R'][0], ix['B'][0]
+    R, G, B = np.empty_like(r), r.copy(), np.empty_like(r)
+    for (y, x) in (ix['R'][0], ix['B'][0]): G[y::2, x::2] = g_na_rb[y::2, x::2]
+    for K, (ky, kx), (oy, ox) in ((R, (ry, rx), (by, bx)), (B, (by, bx), (ry, rx))):
+        K[ky::2, kx::2] = r[ky::2, kx::2]; K[oy::2, ox::2] = prz[oy::2, ox::2]
+        K[ky::2, ox::2] = poz[ky::2, ox::2]; K[oy::2, kx::2] = pio[oy::2, kx::2]
+    return R, G, B
+
+
+def gorace(r):
+    """pojedyncze swiecace piksele: zastap najjasniejszym sasiadem tego samego koloru"""
+    p = np.pad(r, 2, mode='reflect'); H, W = r.shape
+    m = None
+    for y, x in ((-2, 0), (2, 0), (0, -2), (0, 2), (-2, -2), (2, 2), (-2, 2), (2, -2)):
+        q = p[2 + y:2 + y + H, 2 + x:2 + x + W]; m = q.copy() if m is None else np.maximum(m, q, out=m)
+    return np.where(r > m * 1.15 + .012, m, r)
+
+
+def balans(R, G, B):
+    """szare otoczenie liczone tylko z malo nasyconych, dobrze naswietlonych miejsc"""
+    r, g, b = (x[::16, ::16] for x in (R, G, B)); ok = (g > .02) & (np.maximum(np.maximum(r, g), b) < .85)
+    if ok.sum() < 500: ok = g > 0
+    # start od sredniej calego kadru, zeby maly szary przedmiot (np. ekran) nie przejal roli wzorca
+    kr, kb = float(np.median(g[ok]) / np.median(r[ok])), float(np.median(g[ok]) / np.median(b[ok]))
+    for _ in range(12):
+        a, c = r * kr / np.maximum(g, 1e-4), b * kb / np.maximum(g, 1e-4)
+        m = ok & (np.abs(np.log(np.clip(a, .05, 20))) < .45) & (np.abs(np.log(np.clip(c, .05, 20))) < .45)
+        if m.sum() < 200: m = ok
+        kr, kb = np.clip(g[m].sum() / r[m].sum(), .45, 4), np.clip(g[m].sum() / b[m].sum(), .45, 4)
+    return float(kr), float(kb)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('aparat', choices=APARATY); ap.add_argument('plik', nargs='?')
+    ap.add_argument('--klatek', type=int, default=0); ap.add_argument('--poz', type=int); ap.add_argument('--obrot', type=int, default=0, choices=(0, 90, 180, 270)); ap.add_argument('--poziom', action='store_true')
+    ap.add_argument('--surowe'); o = ap.parse_intermixed_args(); A = APARATY[o.aparat]; w, h = A['w'], A['h']; t0 = time.time(); pol = 0
+    if not o.poziom:                                        # obrot telefonu z akcelerometru
+        try: r = subprocess.run(['czujniki', 'polozenie'], capture_output=True, text=True, timeout=4).stdout.split()
+        except (OSError, subprocess.TimeoutExpired): r = []
+        if r and r[0].isdigit(): pol = int(r[0])
+    plik = o.plik or time.strftime('zdjecie-%Y%m%d-%H%M%S-') + o.aparat + '.jpg'
+    k = subprocess.run(['kam-start', o.aparat], capture_output=True, text=True)
+    m = re.search(r' S([A-Z]{4})10_1X10/\S+ \S+ (/dev/v4l-subdev\d+) BytesperLine:(\d+)', k.stdout)
+    if not m: sys.exit('kam-start: ' + k.stdout + k.stderr)
+    wzor, krok = m[1], int(m[3]); S = Sub(m[2]); vcm = None
+    vb = S.zakres(VBL); vb0 = vb[3]; dlug = min(vb[1], int((h + vb0) * 3) - h)      # najdluzej 3x dluzsza klatka
+    S.set(VBL, vb0); e0 = S.zakres(EXP)[1]
+    # ekspozycja w "jednostkach": linie * wzmocnienie
+    maks = e0 + dlug - vb0; cel, jedn = .16, e0 * 4.0
+    def ustaw(j):
+        e = min(j, e0); g = 1.0
+        if j > e0 * 4: e = min(j / 4, maks)
+        g = min(max(j / e, 1), A['gmax'] / A['g1'])
+        gi = max(A['g1'], int(round(g * A['g1']))) if A['g1'] > 1 else max(1, int(np.ceil(g - 1e-6)))
+        e = int(max(8, min(j / (gi / A['g1']), maks)))
+        v = max(vb0, vb0 + e - e0); S.set(VBL, min(v, vb[1])); S.set(EXP, e); S.set(GAIN, gi); return e, gi
+    e, g = ustaw(jedn); st = start(krok, h)
+    try:
+        st.klatka(1)
+        if A['vcm']:                                   # silniczek dopiero przy wlaczonej matrycy
+            for d in glob.glob('/sys/class/video4linux/v4l-subdev*'):
+                if open(d + '/name').read().strip().endswith(A['vcm']):
+                    try: vcm = Sub('/dev/' + os.path.basename(d)); vcm.set(FOCUS, 200 if o.poz is None else o.poz)
+                    except OSError as b: vcm = None; print('silniczek ostrosci nie odpowiada:', b.strerror, file=sys.stderr)
+        for i in range(10):
+            j, prz = jasnosc(st.klatka(), w); c = cel * (.6 if prz > .04 else .8 if prz > .015 else 1)
+            if .88 < c / max(j, 1e-3) < 1.14: break
+            nowe = float(np.clip(jedn * np.clip(c / max(j, 2e-3), .15, 6), 8, maks * A['gmax'] / A['g1']))
+            if abs(nowe / jedn - 1) < .03: break
+            jedn = nowe; e, g = ustaw(jedn); st.klatka(4)
+        opis = f'ekspozycja {e} linii, wzmocnienie {g / A["g1"]:.1f}x, jasnosc {j:.3f}'
+        poz = o.poz
+        if vcm and poz is None:
+            mier = {}
+            if e > e0 * .5:                                # do szukania krotkie klatki i wiecej wzmocnienia
+                ga = min(A['gmax'], int(np.ceil(g * e / (e0 * .97)))); S.set(EXP, min(e0, int(e * g / ga))); S.set(VBL, vb0); S.set(GAIN, ga)
+            def mierz(v):
+                v = int(np.clip(v, 0, 1023))
+                if v not in mier: vcm.set(FOCUS, v); st.klatka(3); mier[v] = ostrosc([st.klatka() for _ in range(3)], w)
+                return mier[v]
+            for proba in range(3):
+                mier.clear()
+                for v in range(0, 1001, 100): mierz(v)
+                for kr in (50, 25):
+                    n = max(mier, key=mier.get); mierz(n - kr); mierz(n + kr)
+                n = max(mier, key=mier.get); stare = mier.pop(n)
+                if .7 < mierz(n) / max(stare, 1e-6) < 1.4 or stare < .5: break     # powtarzalne, czyli kadr sie nie ruszal
+                print('kadr sie poruszyl, szukam ostrosci od nowa', file=sys.stderr)
+            poz = max(mier, key=mier.get); a, b = max(mier.values()), min(mier.values())
+            if os.environ.get('AF'): print(sorted((v, round(x, 2)) for v, x in mier.items()))
+            niepewna = a < b * 1.3
+            if niepewna: poz = 200 if o.aparat == 'glowny' else 0
+            opis += f', ostrosc {poz} (kontrast {b:.2f}..{a:.2f})'
+            if niepewna: opis += ' - malo szczegolow w srodku kadru, ostrosc niepewna'
+            vcm.set(FOCUS, poz); S.set(VBL, max(vb0, vb0 + e - e0)); S.set(EXP, e); S.set(GAIN, g); st.klatka(5)
+        n = o.klatek or (2 if g / A['g1'] <= 2 else 4 if g / A['g1'] <= 6 else 8)
+        suma = np.zeros((h, w), np.uint16)
+        for _ in range(n): suma += pelne(st.klatka(), w)
+    finally:
+        st.stop()
+    if o.surowe: (suma // n).astype('<u2').tofile(o.surowe)
+    t1 = time.time()
+    r = np.clip((suma.astype(np.float32) / n - CZARNY) / (1023 - CZARNY), 0, 1)
+    y, x = np.ogrid[-1:1:h * 1j, -1:1:w * 1j]; r *= (1 + A['win'] * (y * y * (h / w) ** 2 + x * x) / (1 + (h / w) ** 2)).astype(np.float32)
+    r = gorace(r); R, G, B = demozaika(r, wzor); kr, kb = balans(R, G, B); kg = 1 / min(kr, kb, 1); R *= kr * kg; G *= kg; B *= kb * kg
+    np.clip(R, 0, 1, R); np.clip(G, 0, 1, G); np.clip(B, 0, 1, B)
+    # barwy: typowa macierz dla malych matryc (suma wierszy 1)
+    M = ((1.55, -.42, -.13), (-.25, 1.45, -.20), (-.05, -.55, 1.60)); szum = min(1, g / A['g1'] / 14)
+    M = np.array(M) * (1 - .45 * szum) + np.eye(3) * .45 * szum
+    R, G, B = (np.clip(a * R + b * G + c * B, 0, None) for a, b, c in M)
+    L = G[::8, ::8] * .7 + R[::8, ::8] * .2 + B[::8, ::8] * .1; wzm = float(np.clip(.95 / max(np.percentile(L, 99.3), 1e-3), 1, 2.5))
+    ox = np.linspace(0, 1, 4097); v = ox * wzm; v = np.where(v < .7, v, .7 + .3 * (1 - np.exp(-(v - .7) / .3)))
+    v = np.where(v <= .0031308, 12.92 * v, 1.055 * np.clip(v, 1e-9, None) ** (1 / 2.4) - .055); v = v + .12 * (v - .5) * 4 * v * (1 - v)
+    lut = np.clip(v * 255 + .5, 0, 255).astype(np.uint8)
+    im = Image.fromarray(np.dstack([lut[(np.minimum(k, 1) * 4096).astype(np.uint16)] for k in (R, G, B)]))
+    Y, cb, cr = im.convert('YCbCr').split(); pr = (1 + 5 * szum) * w / 4000
+    cb, cr = (k.filter(ImageFilter.GaussianBlur(max(pr, .8))) for k in (cb, cr))
+    if szum > .5 and w < 2000: Y = Y.filter(ImageFilter.GaussianBlur(.6))
+    Y = Y.filter(ImageFilter.UnsharpMask(1.4, int(90 - 60 * szum), 3)); im = Image.merge('YCbCr', (Y, cb, cr)).convert('RGB')
+    # matryce sa wmontowane bokiem: tylne o 90, przednia o 270 stopni
+    kat = (o.obrot + (0 if o.poziom else 270 - pol if o.aparat == 'przod' else 90 + pol)) % 360
+    if kat: im = im.rotate(-kat, expand=True)
+    im.save(plik, quality=93)
+    print(f'{plik}: {im.width}x{im.height}, {opis}, klatek {n}, balans R {kr:.2f} B {kb:.2f}, zdjecie {t1 - t0:.1f} s + obrobka {time.time() - t1:.1f} s')
+
+
+main()

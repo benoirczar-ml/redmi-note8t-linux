@@ -1,0 +1,11 @@
+[Unit]
+Description=Modem jako nosnik WiFi
+Requires=rmtfs.service
+After=rmtfs.service tqftpserv.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=/bin/sleep 2
+ExecStart=/usr/local/sbin/willow-radio
+[Install]
+WantedBy=multi-user.target

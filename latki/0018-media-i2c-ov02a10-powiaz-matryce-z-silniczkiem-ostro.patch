@@ -1,0 +1,26 @@
+From 2124a7f71cf11ccca92988cd8794fc748048dcc2 Mon Sep 17 00:00:00 2001
+From: benoirczar-ml <266089682+benoirczar-ml@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 23:14:57 +0100
+Subject: [PATCH 18/31] media: i2c: ov02a10: powiaz matryce z silniczkiem
+ ostrosci
+
+---
+ drivers/media/i2c/ov02a10.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/media/i2c/ov02a10.c b/drivers/media/i2c/ov02a10.c
+index 906ed7201..8758d9ba2 100644
+--- a/drivers/media/i2c/ov02a10.c
++++ b/drivers/media/i2c/ov02a10.c
+@@ -942,7 +942,7 @@ static int ov02a10_probe(struct i2c_client *client)
+ 		}
+ 	}
+ 
+-	ret = v4l2_async_register_subdev(&ov02a10->subdev);
++	ret = v4l2_async_register_subdev_sensor(&ov02a10->subdev);
+ 	if (ret) {
+ 		dev_err_probe(dev, ret, "failed to register V4L2 subdev\n");
+ 		goto err_power_off;
+-- 
+2.43.0
+

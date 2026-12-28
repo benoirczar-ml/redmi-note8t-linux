@@ -1,0 +1,7 @@
+#!/bin/sh
+# RTC w tym telefonie jest tylko do odczytu: pamietamy roznice miedzy nim a czasem prawdziwym
+R=/sys/class/rtc/rtc0/since_epoch; P=/var/lib/willow-zegar
+case "$1" in
+czytaj) [ -r $R ] && [ -s $P ] || exit 0; t=$(( $(cat $R) + $(cat $P) )); [ $t -gt 1798000000 ] && date -u -s "@$t" >/dev/null && echo "czas z RTC: $(date)";;
+zapisz) [ -r $R ] && [ -e /run/systemd/timesync/synchronized ] || exit 0; echo $(( $(date +%s) - $(cat $R) )) > $P.n && mv $P.n $P;;
+esac

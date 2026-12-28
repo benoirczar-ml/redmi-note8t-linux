@@ -1,0 +1,7 @@
+#!/bin/sh
+# uruchamia modem (nosi WiFi), potem sterownik WiFi; bez petli restartow po awarii
+P=$(for r in /sys/class/remoteproc/*; do [ "$(cat $r/name)" = modem ] && echo $r; done)
+[ "$(cat $P/name)" = modem ] || exit 1
+echo disabled > $P/recovery
+[ "$(cat $P/state)" = running ] || echo start > $P/state
+sleep 8; modprobe ath10k_snoc

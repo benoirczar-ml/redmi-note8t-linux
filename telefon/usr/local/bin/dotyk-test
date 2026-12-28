@@ -1,0 +1,28 @@
+#!/usr/bin/env python3
+"""dotyk-test [sekundy] - zapisuje dotkniecia ekranu i rysuje, gdzie padly"""
+import glob, os, select, struct, sys, time
+czas = float(sys.argv[1]) if len(sys.argv) > 1 else 30
+for d in glob.glob('/sys/class/input/event*/device/name'):
+    if 'NT36672A' in open(d).read(): p = '/dev/input/' + d.split('/')[4]
+f = os.open(p, os.O_RDONLY | os.O_NONBLOCK); kon = time.time() + czas; t0 = time.time()
+slot = 0; pal = {}; slady = []; siatka = [[0] * 36 for _ in range(26)]; naraz = maks = n = 0
+while time.time() < kon:
+    if not select.select([f], [], [], .5)[0]: continue
+    b = os.read(f, 24 * 64)
+    for i in range(0, len(b), 24):
+        _, _, typ, kod, w = struct.unpack_from('<qqHHi', b, i)
+        if typ == 3 and kod == 47: slot = w
+        elif typ == 3 and kod == 57:
+            if w >= 0: pal[slot] = [time.time() - t0, None, None, 0, None, None]
+            elif slot in pal: slady.append(pal.pop(slot))
+            maks = max(maks, len(pal))
+        elif typ == 3 and kod in (53, 54) and slot in pal: pal[slot][4 if kod == 53 else 5] = w
+        elif typ == 0:
+            n += 1
+            for s in pal.values():
+                if None in s[4:6]: continue
+                if s[1] is None: s[1:3] = s[4:6]
+                s[3] += 1; siatka[min(s[5] * 26 // 2340, 25)][min(s[4] * 36 // 1080, 35)] += 1
+print(f'ramek {n}, dotkniec {len(slady)}, najwiecej palcow naraz {maks}')
+for s in slady[:40]: print(f'{s[0]:5.1f} s  start {s[1]},{s[2]}  koniec {s[4]},{s[5]}  punktow {s[3]}')
+print('+' + '-' * 36 + '+'); [print('|' + ''.join('#' if v > 3 else 'o' if v else ' ' for v in r) + '|') for r in siatka]; print('+' + '-' * 36 + '+')

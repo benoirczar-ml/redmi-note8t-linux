@@ -1,0 +1,37 @@
+#!/usr/bin/env python3
+# Stan sieci komorkowej linii 2 wprost przez QRTR/QMI (odczyt). siec_sprawdz.py [sekundy] [linia 0|1]
+import socket,struct,sys,time
+s=socket.socket(42,socket.SOCK_DGRAM); s.settimeout(6)
+# szukanie uslugi NAS (3)
+s.sendto(struct.pack('<IIIII',10,3,0,0,0),(1,0xfffffffe)) if False else None
+import subprocess
+l=[x.split() for x in subprocess.run(['qrtr-lookup'],capture_output=True,text=True).stdout.splitlines()]
+A=[(int(x[3]),int(x[4])) for x in l if x and x[0]=='3'][0]
+t=0
+def q(msg,tlv=b''):
+    global t; t+=1; s.sendto(struct.pack('<BHHH',0,t,msg,len(tlv))+tlv,A)
+    while True:
+        d,_=s.recvfrom(65536); ty,x,m,n=struct.unpack('<BHHH',d[:7])
+        if ty==2 and x==t:
+            r={}; p=7
+            while p+3<=len(d): k,n=struct.unpack('<BH',d[p:p+3]); r[k]=d[p+3:p+3+n]; p+=3+n
+            return r
+lin=int(sys.argv[2]) if len(sys.argv)>2 else 1
+r=q(0x45,struct.pack('<BHB',1,1,lin)); print('linia',lin+1,'wynik',struct.unpack('<HH',r[2]),flush=True)
+REG=['niezalogowany','ZALOGOWANY','szuka','ODMOWA','nieznany']; RAD={0:'brak',4:'GSM',5:'UMTS',8:'LTE'}
+kon=time.time()+float(sys.argv[1] if len(sys.argv)>1 else 5); st=None
+while True:
+    try:
+        r=q(0x4d); x=''
+        for k,g,n in ((0x14,0x19,'LTE'),(0x13,0x18,'UMTS'),(0x12,0x17,'GSM')):
+            if k in r and r[k][0]: x+=n+' '+{1:'usluga ograniczona',2:'ZALOGOWANY (pelna usluga)',4:'uspienie'}.get(r[k][0],str(r[k][0]))
+            v=r.get(g,b'')
+            if len(v)>18 and v[16]: x+=' odmowa kod %d'%v[18]
+        x=x or 'brak uslugi'
+        y=q(0x4f); 
+        for k,o in ((0x14,'LTE'),(0x13,'UMTS'),(0x12,'GSM')):
+            if k in y: x+=' %s %d dBm'%(o,struct.unpack('b',y[k][:1])[0])
+    except TimeoutError: x='modem nie odpowiada'
+    if x!=st: print(time.strftime('%T'),x,flush=True); st=x
+    if time.time()>kon: break
+    time.sleep(3)

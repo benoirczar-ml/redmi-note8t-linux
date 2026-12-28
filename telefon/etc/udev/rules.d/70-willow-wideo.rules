@@ -1,0 +1,3 @@
+SUBSYSTEM=="video4linux", ATTR{name}=="msm_vfe0_video0", SYMLINK+="kamera"
+SUBSYSTEM=="video4linux", ATTR{name}=="qcom-venus-encoder", SYMLINK+="koder"
+SUBSYSTEM=="video4linux", ATTR{name}=="qcom-venus-decoder", SYMLINK+="dekoder"

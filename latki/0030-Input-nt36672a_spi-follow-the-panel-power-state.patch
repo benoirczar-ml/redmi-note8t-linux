@@ -1,0 +1,181 @@
+From 4f57b12707787c6d1316ed06aba390f9835b1758 Mon Sep 17 00:00:00 2001
+From: benoirczar-ml <266089682+benoirczar-ml@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 18:21:51 +0100
+Subject: [PATCH 30/31] Input: nt36672a_spi: follow the panel power state
+
+The panel reset wipes the touch firmware. With a "panel" property the
+driver restarts the controller after every panel power up; without one it
+works on its own as before.
+---
+ drivers/input/touchscreen/nt36672a_spi.c | 113 ++++++++++++++++++-----
+ 1 file changed, 89 insertions(+), 24 deletions(-)
+
+diff --git a/drivers/input/touchscreen/nt36672a_spi.c b/drivers/input/touchscreen/nt36672a_spi.c
+index 1737dc971..0e42318ec 100644
+--- a/drivers/input/touchscreen/nt36672a_spi.c
++++ b/drivers/input/touchscreen/nt36672a_spi.c
+@@ -3,7 +3,9 @@
+  * Novatek NT36672A in-cell touch controller on SPI
+  *
+  * The controller has no flash: its firmware is loaded into RAM on every start.
+- * Supplies and reset are shared with the display and are expected to be on.
++ * Supplies and reset are shared with the display. With a "panel" property the
++ * driver follows the power state of that panel, without one it expects them to
++ * be on, which lets touch work on phones with a dead display.
+  * Register layout and start sequence follow the GPL vendor driver (nt36xxx).
+  */
+ #include <linux/delay.h>
+@@ -16,6 +18,8 @@
+ #include <linux/spi/spi.h>
+ #include <linux/unaligned.h>
+ 
++#include <drm/drm_panel.h>
++
+ #define NT_EVENT_BUF		0x21c00
+ #define  NT_HOST_CMD		0x50
+ #define   NT_CMD_FW_CRC		0xae
+@@ -46,6 +50,8 @@ struct nt36672a {
+ 	struct touchscreen_properties prop;
+ 	const char *fw_name;
+ 	unsigned int wdt_count;
++	struct drm_panel_follower follower;
++	bool running;
+ 	u8 tx[NT_MAX_DATA + 4] ____cacheline_aligned;
+ 	u8 rx[NT_MAX_DATA + 4] ____cacheline_aligned;
+ };
+@@ -270,11 +276,77 @@ static irqreturn_t nt_irq(int irq, void *dev_id)
+ 	return IRQ_HANDLED;
+ }
+ 
++/* Brings the controller up from reset; max_x and max_y are optional */
++static int nt_start(struct nt36672a *ts, unsigned int *max_x, unsigned int *max_y)
++{
++	struct device *dev = &ts->spi->dev;
++	int ret;
++
++	ret = nt_check_id(ts);
++	if (ret)
++		return ret;
++
++	ret = nt_load_firmware(ts);
++	if (ret)
++		return dev_err_probe(dev, ret, "cannot load %s\n", ts->fw_name);
++
++	ret = nt_read(ts, NT_EVENT_BUF + NT_FW_INFO, 16);
++	if (ret)
++		return ret;
++	if ((u8)(ts->rx[2] + ts->rx[3]) != 0xff)
++		return dev_err_probe(dev, -EIO, "bad firmware info %*ph\n", 16, ts->rx + 2);
++	if (max_x) {
++		*max_x = get_unaligned_be16(ts->rx + 6);
++		*max_y = get_unaligned_be16(ts->rx + 8);
++		dev_info(dev, "firmware %u, %ux%u electrodes, %ux%u points\n",
++			 ts->rx[2], ts->rx[4], ts->rx[5], *max_x, *max_y);
++	}
++	ts->wdt_count = 0;
++	return nt_set_page(ts, NT_EVENT_BUF);
++}
++
++/*
++ * The panel owns the shared reset line and supplies. Its reset wipes the
++ * firmware, so the controller is started again after every panel power up.
++ */
++static int nt_panel_prepared(struct drm_panel_follower *follower)
++{
++	struct nt36672a *ts = container_of(follower, struct nt36672a, follower);
++	int ret = nt_start(ts, NULL, NULL);
++
++	if (ret) {
++		dev_err(&ts->spi->dev, "start after panel power up: %d\n", ret);
++		return ret;
++	}
++	enable_irq(ts->spi->irq);
++	ts->running = true;
++	return 0;
++}
++
++static int nt_panel_unpreparing(struct drm_panel_follower *follower)
++{
++	struct nt36672a *ts = container_of(follower, struct nt36672a, follower);
++
++	if (!ts->running)
++		return 0;
++	disable_irq(ts->spi->irq);
++	ts->running = false;
++	input_mt_sync_frame(ts->input);
++	input_sync(ts->input);
++	return 0;
++}
++
++static const struct drm_panel_follower_funcs nt_follower_funcs = {
++	.panel_prepared = nt_panel_prepared,
++	.panel_unpreparing = nt_panel_unpreparing,
++};
++
+ static int nt_probe(struct spi_device *spi)
+ {
+ 	struct device *dev = &spi->dev;
+ 	struct nt36672a *ts;
+-	unsigned int max_x, max_y;
++	unsigned int max_x = 0, max_y = 0;
++	bool follow = drm_is_panel_follower(dev);
+ 	int ret;
+ 
+ 	ts = devm_kzalloc(dev, sizeof(*ts), GFP_KERNEL);
+@@ -292,25 +364,16 @@ static int nt_probe(struct spi_device *spi)
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = nt_check_id(ts);
+-	if (ret)
+-		return ret;
+-
+-	ret = nt_load_firmware(ts);
+-	if (ret)
+-		return dev_err_probe(dev, ret, "cannot load %s\n", ts->fw_name);
+-
+-	ret = nt_read(ts, NT_EVENT_BUF + NT_FW_INFO, 16);
+-	if (ret)
+-		return ret;
+-	if ((u8)(ts->rx[2] + ts->rx[3]) != 0xff)
+-		return dev_err_probe(dev, -EIO, "bad firmware info %*ph\n", 16, ts->rx + 2);
+-	max_x = get_unaligned_be16(ts->rx + 6);
+-	max_y = get_unaligned_be16(ts->rx + 8);
+-	dev_info(dev, "firmware %u, %ux%u electrodes, %ux%u points\n",
+-		 ts->rx[2], ts->rx[4], ts->rx[5], max_x, max_y);
++	if (follow) {
++		device_property_read_u32(dev, "touchscreen-size-x", &max_x);
++		device_property_read_u32(dev, "touchscreen-size-y", &max_y);
++	} else {
++		ret = nt_start(ts, &max_x, &max_y);
++		if (ret)
++			return ret;
++	}
+ 	if (!max_x || !max_y)
+-		return -EIO;
++		return dev_err_probe(dev, -EINVAL, "no touchscreen size\n");
+ 
+ 	ts->input = devm_input_allocate_device(dev);
+ 	if (!ts->input)
+@@ -329,12 +392,14 @@ static int nt_probe(struct spi_device *spi)
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = nt_set_page(ts, NT_EVENT_BUF);
+-	if (ret)
++	ret = devm_request_threaded_irq(dev, spi->irq, NULL, nt_irq,
++					IRQF_ONESHOT | (follow ? IRQF_NO_AUTOEN : 0),
++					dev_name(dev), ts);
++	if (ret || !follow)
+ 		return ret;
+ 
+-	return devm_request_threaded_irq(dev, spi->irq, NULL, nt_irq,
+-					 IRQF_ONESHOT, dev_name(dev), ts);
++	ts->follower.funcs = &nt_follower_funcs;
++	return devm_drm_panel_add_follower(dev, &ts->follower);
+ }
+ 
+ static const struct of_device_id nt_of_match[] = {
+-- 
+2.43.0
+

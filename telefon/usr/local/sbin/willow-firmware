@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+"""willow-firmware [--do KATALOG] : bierze zamkniete pliki (modem, WiFi, DSP, dotyk, GPU, czujniki, glosnik, aparaty) z partycji TEGO telefonu.
+Partycje montuje tylko do odczytu. Nic nie pobiera z sieci. Bez --do instaluje do /."""
+import argparse, glob, os, shutil, struct, subprocess, sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, '/usr/local/lib/willow')
+import matryce
+
+M = '/run/willow-firmware'
+FW, SH = 'lib/firmware', 'usr/share/qcom/sm6125/Xiaomi/willow'
+W = FW + '/qcom/sm6125/xiaomi/willow'
+# partycja, wzorzec, katalog docelowy, nowa nazwa
+PLIKI = [
+    ('modem', 'image/adsp*', W, None), ('modem', 'image/venus*', W, None), ('modem', 'image/modem*', W, None), ('modem', 'image/wlanmdsp.mbn', W, None),
+    ('modem', 'image/bdf_c3j.bin', FW + '/ath10k/WCN3990/hw1.0', 'board.bin'),
+    ('vendor', 'firmware/ipa_fws.*', W, None), ('vendor', 'firmware/a610_zap.*', W, None), ('vendor', 'firmware/novatek_ts_*fw.bin', W, None),
+    ('bluetooth', 'image/cmbtfw12.tlv', FW + '/qca', None), ('bluetooth', 'image/cmnv12.bin', FW + '/qca', None),
+    ('bluetooth', 'image/apbtfw11.tlv', FW + '/qca', 'crbtfw21.tlv'), ('bluetooth', 'image/crnv21.bin', FW + '/qca', None),
+    ('dsp', 'adsp', SH + '/dsp', None), ('vendor', 'etc/acdbdata/*', SH + '/acdb', None),
+    ('vendor', 'etc/sensors/config', SH + '/sensors', None), ('vendor', 'etc/sensors/sns_reg_config', SH + '/sensors', 'sns_reg.conf'),
+    ('persist', 'sensors/registry/registry', SH + '/sensors', None),
+]
+SOC = {'hw_platform': 'IDP', 'platform_subtype': 'Unknown', 'platform_subtype_id': '0', 'platform_version': '65536', 'revision': '1.0', 'soc_id': '394'}
+
+
+def montuj(p):
+    d = f'{M}/{p}'; os.makedirs(d, exist_ok=True); b = '/dev/disk/by-partlabel/' + p
+    for typ, op in (('ext4', 'ro,noload'), ('vfat', 'ro')):
+        if subprocess.run(['mount', '-t', typ, '-o', op, b, d], capture_output=True).returncode == 0: return d
+    sys.exit(f'nie moge zamontowac partycji {p} ({b})')
+
+
+def dsm(cel):
+    """strojenie ochrony glosnika: naglowek + kalibracja tego egzemplarza + tabela 70 parametrow z ACDB"""
+    kal = glob.glob(M + '/persist/audio/*calib_l*') or glob.glob(M + '/persist/**/*calib_l*', recursive=True)
+    a = open(M + '/vendor/etc/acdbdata/IDP/IDP_Speaker_cal.acdb', 'rb').read(); i = a.find(struct.pack('<II', 70, 0x01000001))
+    if not kal or i < 0: print('BRAK danych glosnika, zostanie bez ochrony DSM'); return
+    k = open(kal[0], 'rb').read()[:4]
+    open(os.path.join(cel, W, 'dsm.bin'), 'wb').write(b'WDSM' + k + a[i:i + 4 + 70 * 8]); print('dsm.bin: kalibracja', os.path.basename(kal[0]))
+
+
+def aparaty(cel):
+    """tablice ustawien matryc z bibliotek aparatu"""
+    for n, (moduly, szer, nr, pomin) in matryce.MATRYCE.items():
+        for m in moduly:
+            try: matryce.zapisz(matryce.tablice(f'{M}/vendor/lib/libmmcamera_ginkgo_{m}.so', m, nr, pomin), szer, os.path.join(cel, W, n + '-regs.bin'))
+            except (OSError, ValueError, AssertionError, StopIteration, struct.error) as e: print('aparat', n, m, e); continue
+            print('aparat', n, 'z biblioteki', m); break
+        else: print('BRAK ustawien aparatu', n)
+
+
+def main():
+    a = argparse.ArgumentParser(description=__doc__); a.add_argument('--do', default='/'); cel = a.parse_args().do
+    if os.geteuid(): sys.exit('potrzebny root')
+    par = sorted({p[0] for p in PLIKI}); n = 0
+    try:
+        for p in par: montuj(p)
+        for p, wz, kat, nazwa in PLIKI:
+            zn = glob.glob(f'{M}/{p}/{wz}')
+            if not zn: print('BRAK', p, wz); continue
+            k = os.path.join(cel, kat); os.makedirs(k, exist_ok=True)
+            for z in zn:
+                c = os.path.join(k, nazwa or os.path.basename(z))
+                if os.path.isdir(z): shutil.copytree(z, c, dirs_exist_ok=True, copy_function=shutil.copyfile)
+                else: shutil.copyfile(z, c)
+                n += 1
+        k = os.path.join(cel, SH, 'socinfo'); os.makedirs(k, exist_ok=True)
+        for f, t in SOC.items(): open(os.path.join(k, f), 'w').write(t + '\n')
+        # naglowek dla ath10k: sam opis mozliwosci (WMI TLV, HTT TLV), wlasciwy program WiFi to wlanmdsp.mbn
+        shutil.copyfile(os.path.join(os.path.dirname(os.path.realpath(__file__)), 'ath10k-firmware-5.bin'), os.path.join(cel, FW, 'ath10k/WCN3990/hw1.0/firmware-5.bin'))
+        dsm(cel); aparaty(cel); print('skopiowano pozycji:', n)
+    finally:
+        for p in par: subprocess.run(['umount', f'{M}/{p}'], capture_output=True)
+
+
+main()

@@ -1,0 +1,27 @@
+#!/usr/bin/env python3
+# sms-odbierz [sekundy] [linia] : ile SMS w pamieci, potem czeka na nowe i je wypisuje
+import sys; sys.path.insert(0,'/usr/local/lib/willow')
+from qmi import *
+sek=float(sys.argv[1]) if len(sys.argv)>1 else 30; lin=int(sys.argv[2]) if len(sys.argv)>2 else 1
+w=Q(5); print('linia',w(0x4c,T(1,bytes([lin])))['w'])
+for st,n in ((0,'SIM'),(1,'modem')):
+    for tag,o in ((1,'nieczytane'),(0,'czytane')):
+        r=w(0x31,T(1,bytes([st]))+T(0x10,bytes([tag]))+T(0x11,b'\1')); print(n,o,struct.unpack('<I',r[1][:4])[0] if 1 in r else r['w'])
+print('trasy',w(0x32,T(1,struct.pack('<H',5)+b''.join(bytes([0,c,1,1]) for c in (0,1,2,3,4))))['w'],'powiadomienia',w(1,T(0x10,b'\1'))['w'],flush=True)
+G="@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞ\x1bÆæßÉ !\"#¤%&'()*+,-./0123456789:;<=>?¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿abcdefghijklmnopqrstuvwxyzäöñüà"
+def pdu(d):
+    p=1+d[0]; f=d[p]; n=d[p+1]; p+=3+(n+1)//2; dcs=d[p+1]; p+=9; l=d[p]; u=d[p+1:]; h=(u[0]+1) if f&0x40 else 0
+    if dcs&0x0c==8: return u[h:l].decode('utf-16-be','replace')
+    v=int.from_bytes(u,'little'); z=(h*8+6)//7
+    return ''.join(G[v>>7*i&127] for i in range(z,l))
+kon=time.time()+sek
+while time.time()<kon:
+    e=w.zdarzenie(max(.1,kon-time.time()))
+    if not e: break
+    m,r=e
+    if m==1 and 0x10 in r:
+        d=w(0x22,T(1,r[0x10][:5])+T(0x10,b'\1')).get(1)
+        if d: print('SMS:',pdu(d[4:]),flush=True)
+    elif m==1 and 0x11 in r: print('SMS (wprost):',pdu(r[0x11][8:]),flush=True)
+    else: print('zdarzenie',hex(m),flush=True)
+print('koniec')

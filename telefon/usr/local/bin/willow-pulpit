@@ -1,0 +1,9 @@
+#!/bin/bash
+# pulpit bez ekranu na :20, obraz wysyla tv-ekran
+export DISPLAY=:20 HOME=/root LANG=C.UTF-8
+mkdir -p /dev/shm/pulpit; ROZM=${ROZM:-1856x1044}   # margines, bo telewizor obcina brzegi
+Xvfb :20 -screen 0 ${ROZM}x24 -fbdir /dev/shm/pulpit -nolisten tcp & X=$!
+for i in $(seq 40); do [ -S /tmp/.X11-unix/X20 ] && break; sleep .25; done; sleep .5
+setxkbmap pl; xsetroot -solid '#1d2733' -cursor_name left_ptr; openbox & tint2 & 
+sleep 1; pulpit-okna
+wait $X

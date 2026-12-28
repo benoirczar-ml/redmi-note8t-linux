@@ -1,0 +1,8 @@
+[Unit]
+Description=Przycisk zasilania: krotko gasi i wlacza ekran
+[Service]
+ExecStart=/usr/local/bin/ekran-przycisk
+Restart=always
+RestartSec=5
+[Install]
+WantedBy=multi-user.target

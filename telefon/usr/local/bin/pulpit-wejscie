@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""Klawiatury i myszy podpiete do telefonu (USB, Bluetooth) steruja pulpitem :20. Wykrywa je w trakcie pracy.
+Ekran dotykowy moze byc gladzikiem (polecenie: gladzik).
+Przyciski samego telefonu zostawia w spokoju."""
+import fcntl, os, select, struct, sys, time
+from Xlib import X, display
+from Xlib.ext import xtest
+
+EV_KEY, EV_REL, KEY_A, BTN_LEFT, KEY_ENTER = 1, 2, 30, 0x110, 28
+MYSZ = {0x110: 1, 0x111: 3, 0x112: 2, 0x113: 8, 0x114: 9, 0x115: 9, 0x116: 8}
+EV = struct.Struct('qqHHi')
+USTAW = '/etc/willow-gladzik'
+
+
+def bity(fd, ev, n=96):
+    b = bytearray(n); fcntl.ioctl(fd, 0x80000000 | n << 16 | 0x45 << 8 | 0x20 + ev, b); return int.from_bytes(b, 'little')
+
+
+class Most:
+    def __init__(s): s.d = display.Display(':20'); s.wcis = {}; s.dx = s.dy = 0.0
+
+    def klawisz(s, fd, kod, w):
+        if w == 2: return                                   # powtarzanie robi serwer X
+        if kod in MYSZ: typ, nr = (X.ButtonPress if w else X.ButtonRelease), MYSZ[kod]
+        elif kod < 248: typ, nr = (X.KeyPress if w else X.KeyRelease), kod + 8
+        else: return
+        (s.wcis.setdefault(fd, set()).add if w else s.wcis.setdefault(fd, set()).discard)((typ, nr, kod))
+        if not w: s.wcis[fd] = {x for x in s.wcis[fd] if x[2] != kod}
+        s.ruch(); xtest.fake_input(s.d, typ, nr)
+
+    def ruch(s):
+        x, y = int(s.dx), int(s.dy)
+        if x or y: xtest.fake_input(s.d, X.MotionNotify, True, x=x, y=y); s.dx -= x; s.dy -= y
+
+    def rolka(s, w, a, b):
+        for _ in range(min(abs(w), 10)):
+            for t in (X.ButtonPress, X.ButtonRelease): xtest.fake_input(s.d, t, a if w > 0 else b)
+
+    def zdarzenia(s, fd, dane):
+        rx = ry = 0
+        for _, _, t, k, w in EV.iter_unpack(dane):
+            if t == EV_REL:
+                if k == 0: rx += w
+                elif k == 1: ry += w
+                elif k == 8: s.rolka(w, 4, 5)
+                elif k == 6: s.rolka(w, 7, 6)
+            elif t == EV_KEY: s.klawisz(fd, k, w)
+        if rx or ry:
+            m = 1 + min((abs(rx) + abs(ry)) / 24, 1.5); s.dx += rx * m; s.dy += ry * m; s.ruch()
+        s.d.flush()
+
+    def pusc(s, fd):
+        for t, nr, _ in s.wcis.pop(fd, ()): xtest.fake_input(s.d, X.KeyRelease if t == X.KeyPress else X.ButtonRelease, nr)
+        s.d.flush()
+
+
+class Gladzik:
+    """1 palec: ruch, dotkniecie = klik, dotknij i zaraz przeciagnij = przeciaganie; 2 palce: przewijanie, dotkniecie = prawy; 3 palce = srodkowy"""
+    TAP, DRUGI, LUZ, ROLKA = .22, .20, 22, 45                # sekundy, sekundy, punkty ekranu, punkty na zabek rolki
+
+    def __init__(s, m, obrot='pion', predkosc=1.0):
+        s.m, s.v = m, predkosc; s.ob = {'pion': (1, 0, 0, 1), 'lewo': (0, 1, -1, 0), 'prawo': (0, -1, 1, 0)}[obrot]
+        s.slot = 0; s.poz = {}; s.nowe = {}; s.ref = {}      # polozenie w kazdym slocie; palce na ekranie; poprzednia ramka
+        s.t0 = s.droga = s.ile = 0; s.rx = s.ry = s.sx = s.sy = 0.0; s.puscic = None; s.ciagnie = False; s.przewija = False
+
+    def guzik(s, nr, w): xtest.fake_input(s.m.d, X.ButtonPress if w else X.ButtonRelease, nr)
+
+    def czas(s):
+        """puszcza lewy przycisk po dotknieciu, jesli drugie nie nadeszlo"""
+        if s.puscic and time.monotonic() > s.puscic: s.guzik(1, 0); s.puscic = None; s.m.d.flush()
+        return .03 if s.puscic else 1
+
+    def zdarzenia(s, dane, teraz=None):
+        for _, _, t, k, w in EV.iter_unpack(dane):
+            if t == 3:
+                if k == 0x2f: s.slot = w
+                elif k == 0x39:
+                    if w >= 0: s.nowe[s.slot] = 1
+                    else: s.nowe.pop(s.slot, None)
+                    s.ref.pop(s.slot, None)
+                elif k in (0x35, 0x36): s.poz.setdefault(s.slot, [None, None])[k - 0x35] = w
+            elif t == 0 and k == 0: s.ramka(teraz or time.monotonic())
+        s.m.d.flush()
+
+    def ramka(s, t):
+        n = len(s.nowe)
+        if n and not s.ile:                                 # pierwszy palec
+            s.t0, s.droga, s.ile, s.przewija = t, 0, n, False; s.sx = s.sy = 0.0
+            s.ciagnie = bool(s.puscic); s.puscic = None
+        s.ile = max(s.ile, n) if s.ile else 0
+        d = []
+        for i in s.nowe:
+            p = s.poz.get(i)
+            if not p or None in p: continue
+            if i in s.ref: d.append((p[0] - s.ref[i][0], p[1] - s.ref[i][1]))
+            s.ref[i] = list(p)
+        if d:
+            dx, dy = (sum(x[j] for x in d) / len(d) for j in (0, 1)); a = s.ob; dx, dy = dx * a[0] + dy * a[1], dx * a[2] + dy * a[3]
+            s.droga += abs(dx) + abs(dy)
+            if s.ile == 1:
+                if s.droga > 6 or t - s.t0 > s.TAP:           # drobne drgniecie przy dotknieciu nie rusza kursora
+                    m = s.v * (.7 + min((abs(dx) + abs(dy)) / 18, 2.3)); s.m.dx += dx * m; s.m.dy += dy * m; s.m.ruch()
+            elif n >= 2 and s.ile == 2 and (s.przewija or s.droga > s.LUZ):
+                s.przewija = True; s.sx += dx; s.sy += dy
+                for o, g in (('sy', (4, 5)), ('sx', (6, 7))):  # tresc idzie za palcami
+                    z = int(getattr(s, o) / s.ROLKA)
+                    if z: s.m.rolka(z, *g); setattr(s, o, getattr(s, o) - z * s.ROLKA)
+        if not n and s.ile:                                 # ostatni palec w gore
+            tap = t - s.t0 < s.TAP + .06 * (s.ile - 1) and s.droga < s.LUZ
+            if s.ciagnie:
+                s.guzik(1, 0); s.ciagnie = False
+                if tap: s.guzik(1, 1); s.guzik(1, 0)         # dwa szybkie dotkniecia = podwojny klik
+            elif tap and s.ile == 1: s.guzik(1, 1); s.puscic = t + s.DRUGI
+            elif tap and s.ile <= 3: g = 3 if s.ile == 2 else 2; s.guzik(g, 1); s.guzik(g, 0)
+            s.ile = 0
+
+    def koniec(s):
+        if s.puscic or s.ciagnie: s.guzik(1, 0); s.m.d.flush()
+
+
+def ustawienia():
+    try: u = dict(x.split('=', 1) for x in open(USTAW).read().split())
+    except OSError: return None
+    return None if u.get('stan') != 'tak' else (u.get('obrot', 'pion'), float(u.get('predkosc', 1)))
+
+
+def main():
+    for _ in range(40):
+        try: m = Most(); break
+        except Exception: time.sleep(.5)
+    else: sys.exit('pulpit :20 nie dziala')
+    otwarte, pominiete, nast = {}, set(), 0; ust = ustawienia(); gl = {}
+    while True:
+        if time.time() > nast:
+            nast = time.time() + 1; sa = {x for x in os.listdir('/dev/input') if x.startswith('event')}; pominiete &= sa
+            for n in sa - pominiete - {v[0] for v in otwarte.values()}:
+                try:
+                    fd = os.open('/dev/input/' + n, os.O_RDONLY | os.O_NONBLOCK); kl, rel = bity(fd, EV_KEY), bity(fd, EV_REL)
+                    nazwa = open(f'/sys/class/input/{n}/device/name').read().strip()
+                    abs_ = bity(fd, 3); dotyk = ust and abs_ >> 0x35 & 1 and abs_ >> 0x36 & 1 and not kl >> BTN_LEFT & 1
+                    if dotyk: gl[fd] = Gladzik(m, *ust)
+                    elif not ((kl >> KEY_A & 1 and kl >> KEY_ENTER & 1) or (kl >> BTN_LEFT & 1 and rel & 3) ): os.close(fd); pominiete.add(n); continue
+                    fcntl.ioctl(fd, 0x40044590, 1)          # na wylacznosc, zeby konsola tekstowa nie dostawala klawiszy
+                    otwarte[fd] = (n, nazwa); print('podlaczono:', nazwa, flush=True)
+                except OSError: pass
+        for fd in select.select(list(otwarte), [], [], min([1, *(g.czas() for g in gl.values())]))[0]:
+            try: dane = os.read(fd, EV.size * 64)
+            except BlockingIOError: continue
+            except OSError: dane = b''
+            if dane: gl[fd].zdarzenia(dane) if fd in gl else m.zdarzenia(fd, dane)
+            else:
+                if fd in gl: gl.pop(fd).koniec()
+                print('odlaczono:', otwarte.pop(fd)[1], flush=True); m.pusc(fd); os.close(fd)
+
+
+if __name__ == '__main__':
+    if sys.argv[1:] == ['--proba']:                         # sprawdzenie bez sprzetu: kursor na terminal, klik, tekst, Enter
+        m = Most(); e = lambda t, k, w: EV.pack(0, 0, t, k, w)
+        for _ in range(30): m.zdarzenia(0, e(EV_REL, 0, -40) + e(EV_REL, 1, -30))
+        for _ in range(10): m.zdarzenia(0, e(EV_REL, 0, 18) + e(EV_REL, 1, 18))
+        m.zdarzenia(0, e(EV_KEY, 0x110, 1) + e(EV_KEY, 0x110, 0)); time.sleep(.3)
+        for k in (18, 46, 35, 24, 57, 20, 18, 31, 20, 57):     # echo test
+            m.zdarzenia(0, e(EV_KEY, k, 1)); m.zdarzenia(0, e(EV_KEY, k, 0)); time.sleep(.03)
+        m.zdarzenia(0, e(EV_KEY, 100, 1) + e(EV_KEY, 30, 1) + e(EV_KEY, 30, 0) + e(EV_KEY, 38, 1) + e(EV_KEY, 38, 0) + e(EV_KEY, 100, 0) + e(EV_KEY, 28, 1) + e(EV_KEY, 28, 0)); time.sleep(.5)
+    else: main()

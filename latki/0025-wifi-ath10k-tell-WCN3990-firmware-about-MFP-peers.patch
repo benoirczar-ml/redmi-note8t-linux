@@ -1,0 +1,49 @@
+From 164fd9c8e73dce2bcc3d79cf6667ffa05d47fb4b Mon Sep 17 00:00:00 2001
+From: benoirczar-ml <266089682+benoirczar-ml@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 17:29:29 +0100
+Subject: [PATCH 25/31] wifi: ath10k: tell WCN3990 firmware about MFP peers
+
+WLAN.HL.3.x firmware images do not carry the "mfp" feature bit, so the
+driver never sets the PMF peer flag for them although it advertises MFP
+to mac80211. The firmware runs the block ack handshake itself and then
+sends its ADDBA requests unprotected. The AP drops them, the firmware
+holds back transmission for the 100 TU response timeout, three times in
+a row, and starts over a second later.
+
+On an MFP network this blocked transmission for about 28% of the time
+and prevented A-MPDU. Setting the flag on WCN3990 fixes both:
+
+  ping to AP:   10 ms average, 160 ms max -> 1 ms average, 10 ms max
+  TCP transmit: 22 Mbit/s -> 104 Mbit/s
+  TCP receive:  30 Mbit/s -> 126 Mbit/s
+
+Tested on Xiaomi Redmi Note 8T, WLAN.HL.3.0.2-00656-QCAHLSWMTPLZ-1.
+---
+ drivers/net/wireless/ath/ath10k/mac.c | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/net/wireless/ath/ath10k/mac.c b/drivers/net/wireless/ath/ath10k/mac.c
+index f99586e64..d93e93381 100644
+--- a/drivers/net/wireless/ath/ath10k/mac.c
++++ b/drivers/net/wireless/ath/ath10k/mac.c
+@@ -2253,9 +2253,15 @@ static void ath10k_peer_assoc_h_crypto(struct ath10k *ar,
+ 		arg->peer_flags |= ar->wmi.peer_flags->need_gtk_2_way;
+ 	}
+ 
++	/* WLAN.HL.3.x images carry no "mfp" feature bit, yet the firmware does
++	 * the block ack handshake itself. Unless it is told that the peer uses
++	 * MFP, it sends ADDBA requests in the clear, the AP drops them and every
++	 * retry stalls transmission for 3 x 100 TU.
++	 */
+ 	if (sta->mfp &&
+-	    test_bit(ATH10K_FW_FEATURE_MFP_SUPPORT,
+-		     ar->running_fw->fw_file.fw_features)) {
++	    (QCA_REV_WCN3990(ar) ||
++	     test_bit(ATH10K_FW_FEATURE_MFP_SUPPORT,
++		      ar->running_fw->fw_file.fw_features))) {
+ 		arg->peer_flags |= ar->wmi.peer_flags->pmf;
+ 	}
+ }
+-- 
+2.43.0
+

@@ -1,0 +1,12 @@
+#!/usr/bin/env python3
+# wibracja [ile] [co_ile_s] [ms]  - silniczek przez force feedback
+import fcntl, struct, sys, time, glob
+a=[float(x) for x in sys.argv[1:]]+[None]*3
+n=int(a[0] or 5); co=a[1] or 1; ms=int(a[2] or 400)
+ev=[p for p in glob.glob('/sys/class/input/event*') if 'vib' in open(p+'/device/name').read()][0]
+f=open('/dev/input/'+ev.split('/')[-1],'r+b',buffering=0)
+b=bytearray(48); struct.pack_into('HhHHHHH',b,0,0x50,-1,0,0,0,ms,0); struct.pack_into('HH',b,16,0xe000,0)
+fcntl.ioctl(f,0x40304580,b,True); i=struct.unpack_from('h',b,2)[0]
+for k in range(n):
+    f.write(struct.pack('qqHHi',0,0,0x15,i,1)); time.sleep(co)
+print('wyslane',n)

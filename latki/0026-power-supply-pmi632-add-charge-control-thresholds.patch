@@ -1,0 +1,257 @@
+From beea1b7e93b32e16a27b8d650e128a59fb1e56db Mon Sep 17 00:00:00 2001
+From: benoirczar-ml <266089682+benoirczar-ml@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 18:11:13 +0100
+Subject: [PATCH 26/31] power: supply: pmi632: add charge control thresholds
+
+Let userspace pick where charging stops (50 to 100 %) and resumes. At the
+end threshold the charger is disabled while the input keeps carrying the
+phone, which is what a permanently plugged in server wants.
+
+Charging is enabled again on driver removal and on shutdown, because the
+PMIC keeps the bit over a reboot.
+---
+ drivers/power/supply/qcom_pmi632_battery.c | 117 +++++++++++++++++----
+ 1 file changed, 96 insertions(+), 21 deletions(-)
+
+diff --git a/drivers/power/supply/qcom_pmi632_battery.c b/drivers/power/supply/qcom_pmi632_battery.c
+index 6bf819836..b8ebf31f2 100644
+--- a/drivers/power/supply/qcom_pmi632_battery.c
++++ b/drivers/power/supply/qcom_pmi632_battery.c
+@@ -4,13 +4,15 @@
+  *
+  * The charger state machine, JEITA temperature limits and termination run in
+  * hardware. This driver reports state, picks the input current limit for the
+- * detected source and derates the charge current by temperature.
++ * detected source and derates the charge current by temperature. With an end
++ * threshold set it stops charging there and lets the input carry the phone.
+  *
+  * High voltage (QC) negotiation is kept off: nothing here guards the D+/D-
+  * levels it relies on, and a QC adapter was seen drifting down to 4.4 V.
+  */
+ #include <linux/bitops.h>
+ #include <linux/bits.h>
++#include <linux/cleanup.h>
+ #include <linux/devm-helpers.h>
+ #include <linux/iio/consumer.h>
+ #include <linux/math64.h>
+@@ -92,6 +94,9 @@ enum { INHIBIT, TRICKLE, PRECHARGE, FULLON, TAPER, TERMINATE, PAUSE, DISABLE };
+ #define STALL_BACKOFF_POLLS		20
+ #define EMPTY_UV			3350000
+ #define EMPTY_POLLS			5
++#define LIMIT_MIN			50
++#define LIMIT_GAP			5
++#define LIMIT_POLLS			5
+ 
+ struct pmi632_bat {
+ 	struct device *dev;
+@@ -106,6 +111,9 @@ struct pmi632_bat {
+ 	int last_status, last_online, last_health, last_source;
+ 	int fcc_user_ua, fcc_ua, temp_zone;
+ 	int stalled, backoff, empty;
++	struct mutex limit_lock;	/* behaviour and thresholds */
++	int behaviour, limit_start, limit_end, limit_polls;
++	bool held;
+ };
+ 
+ static int bat_voltage(struct pmi632_bat *b, int *uv)
+@@ -243,21 +251,7 @@ static int bat_health(struct pmi632_bat *b, int *health)
+ 	return 0;
+ }
+ 
+-static int bat_behaviour(struct pmi632_bat *b, int *val)
+-{
+-	unsigned int en, il;
+-	int ret = regmap_read(b->regmap, b->chg + CHGR_ENABLE_CMD, &en);
+-
+-	if (!ret)
+-		ret = regmap_read(b->regmap, b->chg + USBIN_CMD_IL, &il);
+-	if (ret)
+-		return ret;
+-	*val = (il & USBIN_SUSPEND) ? POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE :
+-	       (en & CHGR_ENABLE) ? POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO :
+-				    POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE;
+-	return 0;
+-}
+-
++/* limit_lock held */
+ static int bat_set_behaviour(struct pmi632_bat *b, int val)
+ {
+ 	bool charge, suspend;
+@@ -265,7 +259,7 @@ static int bat_set_behaviour(struct pmi632_bat *b, int val)
+ 
+ 	switch (val) {
+ 	case POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO:
+-		charge = true;
++		charge = !b->held;
+ 		suspend = false;
+ 		break;
+ 	case POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE:
+@@ -282,9 +276,41 @@ static int bat_set_behaviour(struct pmi632_bat *b, int val)
+ 	ret = regmap_assign_bits(b->regmap, b->chg + USBIN_CMD_IL, USBIN_SUSPEND, suspend);
+ 	if (!ret)
+ 		ret = regmap_assign_bits(b->regmap, b->chg + CHGR_ENABLE_CMD, CHGR_ENABLE, charge);
++	if (!ret)
++		b->behaviour = val;
+ 	return ret;
+ }
+ 
++static void bat_check_limit(struct pmi632_bat *b)
++{
++	bool hold;
++	int pct;
++
++	guard(mutex)(&b->limit_lock);
++	if (b->limit_end >= 100) {
++		hold = false;
++		b->limit_polls = LIMIT_POLLS;
++	} else {
++		if (bat_capacity(b, &pct))
++			return;
++		hold = b->held ? pct > b->limit_start : pct >= b->limit_end;
++	}
++	if (hold == b->held) {
++		b->limit_polls = 0;
++		return;
++	}
++	/* the reading moves with the load, wait until it settles */
++	if (++b->limit_polls < LIMIT_POLLS)
++		return;
++	b->limit_polls = 0;
++	b->held = hold;
++	if (bat_set_behaviour(b, b->behaviour)) {
++		b->held = !hold;
++		return;
++	}
++	dev_info(b->dev, "charging %s\n", hold ? "held at the end threshold" : "allowed");
++}
++
+ /* Same or below the vendor step/JEITA table for this cell; 2 C hysteresis. */
+ static const struct { int below; int ua; } fcc_temp[] = {
+ 	{ 0, 0 }, { 100, 400000 }, { 150, 1000000 }, { 430, 2000000 }, { 550, 500000 }, { INT_MAX, 0 },
+@@ -463,7 +489,14 @@ static int bat_get(struct power_supply *psy, enum power_supply_property psp,
+ 		val->intval = b->info->constant_charge_current_max_ua;
+ 		return 0;
+ 	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+-		return bat_behaviour(b, &val->intval);
++		val->intval = b->behaviour;
++		return 0;
++	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
++		val->intval = b->limit_start;
++		return 0;
++	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
++		val->intval = b->limit_end;
++		return 0;
+ 	default:
+ 		return -EINVAL;
+ 	}
+@@ -473,7 +506,10 @@ static int bat_set(struct power_supply *psy, enum power_supply_property psp,
+ 		   const union power_supply_propval *val)
+ {
+ 	struct pmi632_bat *b = power_supply_get_drvdata(psy);
+-	int x = val->intval, ret;
++	int x = val->intval, ret = 0;
++
++	if (!b->info)
++		return -EAGAIN;
+ 
+ 	switch (psp) {
+ 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
+@@ -489,7 +525,23 @@ static int bat_set(struct power_supply *psy, enum power_supply_property psp,
+ 		ret = bat_apply_fcc(b);
+ 		break;
+ 	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+-		ret = bat_set_behaviour(b, x);
++		scoped_guard(mutex, &b->limit_lock)
++			ret = bat_set_behaviour(b, x);
++		break;
++	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
++		scoped_guard(mutex, &b->limit_lock) {
++			if (x < 0 || x >= b->limit_end)
++				return -EINVAL;
++			b->limit_start = x;
++		}
++		break;
++	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
++		if (x < LIMIT_MIN || x > 100)
++			return -EINVAL;
++		scoped_guard(mutex, &b->limit_lock) {
++			b->limit_end = x;
++			b->limit_start = x - LIMIT_GAP;
++		}
+ 		break;
+ 	default:
+ 		return -EINVAL;
+@@ -502,7 +554,9 @@ static int bat_writeable(struct power_supply *psy, enum power_supply_property ps
+ {
+ 	return psp == POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE ||
+ 	       psp == POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT ||
+-	       psp == POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR;
++	       psp == POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR ||
++	       psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD ||
++	       psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD;
+ }
+ 
+ static const enum power_supply_property bat_props[] = {
+@@ -521,6 +575,8 @@ static const enum power_supply_property bat_props[] = {
+ 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT,
+ 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX,
+ 	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
++	POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD,
++	POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
+ };
+ 
+ static const struct power_supply_desc bat_desc = {
+@@ -580,6 +636,7 @@ static void bat_poll(struct work_struct *work)
+ 	int status, type, on, health, src;
+ 
+ 	bat_apply_fcc(b);
++	bat_check_limit(b);
+ 	if (!usb_source(b, &src)) {
+ 		if (src != b->last_source && (src == SRC_NONE || src >= SRC_PORT)) {
+ 			if (src >= SRC_PORT && !usb_apply_source(b, src))
+@@ -617,10 +674,16 @@ static int pmi632_bat_probe(struct platform_device *pdev)
+ 	if (!b)
+ 		return -ENOMEM;
+ 	b->dev = dev;
++	b->behaviour = POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
++	b->limit_end = 100;
++	b->limit_start = 100 - LIMIT_GAP;
++	platform_set_drvdata(pdev, b);
+ 	b->regmap = dev_get_regmap(dev->parent, NULL);
+ 	if (!b->regmap)
+ 		return dev_err_probe(dev, -ENODEV, "no regmap\n");
+ 	ret = devm_mutex_init(dev, &b->lock);
++	if (!ret)
++		ret = devm_mutex_init(dev, &b->limit_lock);
+ 	if (ret)
+ 		return ret;
+ 	ret = of_property_read_u32_array(dev->of_node, "reg", reg, 2);
+@@ -692,6 +755,16 @@ static int pmi632_bat_probe(struct platform_device *pdev)
+ 	return 0;
+ }
+ 
++/* The PMIC keeps the enable bit over a reboot, never leave charging off. */
++static void pmi632_bat_shutdown(struct platform_device *pdev)
++{
++	struct pmi632_bat *b = platform_get_drvdata(pdev);
++
++	cancel_delayed_work_sync(&b->poll);
++	regmap_clear_bits(b->regmap, b->chg + USBIN_CMD_IL, USBIN_SUSPEND);
++	regmap_set_bits(b->regmap, b->chg + CHGR_ENABLE_CMD, CHGR_ENABLE);
++}
++
+ static const struct of_device_id pmi632_bat_of_match[] = {
+ 	{ .compatible = "qcom,pmi632-battery" },
+ 	{ }
+@@ -700,6 +773,8 @@ MODULE_DEVICE_TABLE(of, pmi632_bat_of_match);
+ 
+ static struct platform_driver pmi632_bat_driver = {
+ 	.probe = pmi632_bat_probe,
++	.remove = pmi632_bat_shutdown,
++	.shutdown = pmi632_bat_shutdown,
+ 	.driver = {
+ 		.name = "qcom-pmi632-battery",
+ 		.of_match_table = pmi632_bat_of_match,
+-- 
+2.43.0
+

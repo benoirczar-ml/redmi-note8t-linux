@@ -1,0 +1,69 @@
+From 973e6ab5770d6bcabbab3f271bb40347a71b401b Mon Sep 17 00:00:00 2001
+From: benoirczar-ml <266089682+benoirczar-ml@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 20:53:36 +0100
+Subject: [PATCH 09/31] net: ipa: SM6125 (IPA 4.2 bez interconnect)
+
+---
+ drivers/net/ipa/data/ipa_data-v4.2.c | 20 ++++++++++++++++++++
+ drivers/net/ipa/ipa_data.h           |  1 +
+ drivers/net/ipa/ipa_main.c           |  4 ++++
+ 3 files changed, 25 insertions(+)
+
+diff --git a/drivers/net/ipa/data/ipa_data-v4.2.c b/drivers/net/ipa/data/ipa_data-v4.2.c
+index f5ed5d745..351544ea0 100644
+--- a/drivers/net/ipa/data/ipa_data-v4.2.c
++++ b/drivers/net/ipa/data/ipa_data-v4.2.c
+@@ -383,3 +383,23 @@ const struct ipa_data ipa_data_v4_2 = {
+ 	.mem_data		= &ipa_mem_data,
+ 	.power_data		= &ipa_power_data,
+ };
++
++/* SM6125 has the same IPA v4.2 but no interconnect provider; the RPM firmware
++ * keeps the buses running at their default rates.
++ */
++static const struct ipa_power_data ipa_power_data_sm6125 = {
++	.core_clock_rate	= 100 * 1000 * 1000,	/* Hz */
++};
++
++/* Configuration data for SM6125 (IPA v4.2, no interconnects) */
++const struct ipa_data ipa_data_v4_2_sm6125 = {
++	.version		= IPA_VERSION_4_2,
++	.qsb_count		= ARRAY_SIZE(ipa_qsb_data),
++	.qsb_data		= ipa_qsb_data,
++	.modem_route_count	= 8,
++	.endpoint_count		= ARRAY_SIZE(ipa_gsi_endpoint_data),
++	.endpoint_data		= ipa_gsi_endpoint_data,
++	.resource_data		= &ipa_resource_data,
++	.mem_data		= &ipa_mem_data,
++	.power_data		= &ipa_power_data_sm6125,
++};
+diff --git a/drivers/net/ipa/ipa_data.h b/drivers/net/ipa/ipa_data.h
+index 3eb9dc2ce..0d1f5ba66 100644
+--- a/drivers/net/ipa/ipa_data.h
++++ b/drivers/net/ipa/ipa_data.h
+@@ -248,6 +248,7 @@ struct ipa_data {
+ extern const struct ipa_data ipa_data_v3_1;
+ extern const struct ipa_data ipa_data_v3_5_1;
+ extern const struct ipa_data ipa_data_v4_2;
++extern const struct ipa_data ipa_data_v4_2_sm6125;
+ extern const struct ipa_data ipa_data_v4_5;
+ extern const struct ipa_data ipa_data_v4_7;
+ extern const struct ipa_data ipa_data_v4_9;
+diff --git a/drivers/net/ipa/ipa_main.c b/drivers/net/ipa/ipa_main.c
+index 14ac2d2fa..77ac8bc4f 100644
+--- a/drivers/net/ipa/ipa_main.c
++++ b/drivers/net/ipa/ipa_main.c
+@@ -652,6 +652,10 @@ static const struct of_device_id ipa_match[] = {
+ 		.compatible	= "qcom,sc7180-ipa",
+ 		.data		= &ipa_data_v4_2,
+ 	},
++	{
++		.compatible	= "qcom,sm6125-ipa",
++		.data		= &ipa_data_v4_2_sm6125,
++	},
+ 	{
+ 		.compatible	= "qcom,sdx55-ipa",
+ 		.data		= &ipa_data_v4_5,
+-- 
+2.43.0
+

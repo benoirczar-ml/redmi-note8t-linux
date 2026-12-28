@@ -1,0 +1,27 @@
+#!/bin/busybox sh
+# Start: system z pamieci telefonu (willow-emmc), a gdy go brak lub uszkodzony, z karty SD (willow-root)
+/bin/busybox --install -s /bin
+export PATH=/bin
+mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev
+mow() { echo "WILLOW: $*" > /dev/kmsg; }
+etykieta() { dd if=$1 bs=1 skip=1144 count=11 2>/dev/null | tr -d '\0'; }
+szukaj() { for d in /dev/mmcblk*p* /dev/vd*; do [ -b "$d" ] && [ "$(etykieta $d)" = "$1" ] && echo $d && return; done; }
+startuj() { # $1 = partycja
+  mkdir -p /root; mount -t ext4 -o noatime $1 /root || { mow "nie montuje $1"; return; }
+  [ -x /root/sbin/init ] || [ -L /root/sbin/init ] || { mow "brak systemu na $1"; umount /root; return; }
+  # w pamieci telefonu zapis tylko do partycji systemu; radio, bootloader itd. tylko odczyt
+  for p in /dev/mmcblk*p*; do [ -b "$p" ] || continue; case $p in $1|*boot*|*rpmb*) ;; *) blockdev --setro $p;; esac; done
+  mow "system: $1"; mkdir -p /root/var/log/start; dmesg > /root/var/log/start/dmesg-ostatni.txt 2>/dev/null; sync
+  mount --move /dev /root/dev; umount /proc /sys; exec switch_root /root /sbin/init
+}
+mow "init dziala"
+for i in $(seq 15); do E=$(szukaj willow-emmc); [ -n "$E" ] && break; [ $i -ge 4 ] && [ -n "$(szukaj willow-root)" ] && break; sleep 1; done
+[ -n "$E" ] && startuj $E
+for i in $(seq 20); do S=$(szukaj willow-root); [ -n "$S" ] && break; sleep 1; done
+[ -n "$S" ] && startuj $S
+mow "brak systemu; bloki: $(ls /sys/block | tr '\n' ' ')"
+( sleep 600; mow "restart awaryjny"; sync; reboot -f ) &
+mount -t configfs none /sys/kernel/config; G=/sys/kernel/config/usb_gadget/g; mkdir -p $G; cd $G
+echo 0x1d6b > idVendor; echo 0x0104 > idProduct; mkdir -p strings/0x409 configs/c.1 functions/acm.gs0; echo "Willow awaryjnie" > strings/0x409/product
+ln -s functions/acm.gs0 configs/c.1/; cd /; for i in $(seq 30); do U=$(ls /sys/class/udc | head -1); [ -n "$U" ] && echo $U > $G/UDC && break; sleep 1; done
+while :; do setsid sh -c 'exec sh -i </dev/ttyGS0 >/dev/ttyGS0 2>&1'; sleep 1; done

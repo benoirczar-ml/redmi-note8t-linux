@@ -1,0 +1,32 @@
+#!/usr/bin/env python3
+# gps-sprawdz [sekundy] [pozycja] : satelity i stan; wspolrzedne tylko po dopisaniu slowa "pozycja"
+import sys; sys.path.insert(0,'/usr/local/lib/willow')
+from qmi import *
+sek=float(sys.argv[1]) if len(sys.argv)>1 else 60; poz='pozycja' in sys.argv
+g=Q(16); print('zdarzenia',g(0x21,T(1,struct.pack('<Q',0x1ff)))['w'])
+g(0x3a,T(1,struct.pack('<I',1)))  # zdjecie blokady silnika, bez tego status 7
+print('czas',g(0x38,T(1,struct.pack('<Q',int(time.time()*1000)))+T(2,struct.pack('<I',500)))['w'],end=' ')
+print('start',g(0x22,T(1,b'\1')+T(0x10,struct.pack('<I',1))+T(0x12,struct.pack('<I',1))+T(0x13,struct.pack('<I',1000)))['w'],flush=True)
+ST={0:'USTALONA',1:'szukam',2:'blad ogolny',3:'przekroczony czas',4:'przerwane',5:'zly parametr',6:'telefon w trybie offline',7:'silnik zablokowany'}
+SY={1:'GPS',2:'Galileo',3:'SBAS',4:'BeiDou',5:'GLONASS',6:'BeiDou',7:'QZSS'}
+t0=time.time(); kon=t0+sek; ps=None; naj={}; w={}; ost=0; inne=set(); ind={}
+try:
+    while time.time()<kon:
+        e=g.zdarzenie(max(.1,kon-time.time()))
+        if e is None: break
+        m,r=e; ind[hex(m)]=ind.get(hex(m),0)+1
+        if m==0x24:
+            s=struct.unpack('<I',r[1])[0]
+            if s!=ps: ps=s; print('%4d s pozycja: %s'%(time.time()-t0,ST.get(s,s)),flush=True)
+            if 0x10 in r and 0x11 in r and s==0 and poz: print('%.6f %.6f'%(struct.unpack('<d',r[0x10])[0],struct.unpack('<d',r[0x11])[0]),flush=True)
+        elif m==0x25 and 0x10 in r:
+            v=r[0x10]; w={}
+            for i in range(v[0]):
+                b=v[1+28*i:29+28*i]
+                if len(b)<28: break
+                _,sy,sid,_,_,_,_,_,snr=struct.unpack('<IIHBIBfff',b)
+                if snr>0: w.setdefault(SY.get(sy,sy),[]).append(round(snr)); naj[(sy,sid)]=max(naj.get((sy,sid),0),snr)
+        if time.time()-ost>10: ost=time.time(); print('%4d s satelity: %s'%(ost-t0,w),flush=True)
+        if m not in(0x24,0x25,0x26) and m not in inne: inne.add(m); print('zdarzenie',hex(m),{hex(k):x[:8].hex() for k,x in r.items()},flush=True)
+finally: print('stop',g(0x23,T(1,b'\1'))['w'],ind)
+print('satelitow z sygnalem',len(naj),'najmocniejszy',round(max(naj.values(),default=0)),'dB-Hz')

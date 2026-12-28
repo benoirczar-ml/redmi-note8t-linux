@@ -1,0 +1,289 @@
+From 230364cf573b035326562da5a47ec6663f710afb Mon Sep 17 00:00:00 2001
+From: benoirczar-ml <266089682+benoirczar-ml@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 19:05:01 +0100
+Subject: [PATCH 06/31] power: supply: pmi632: wybor pradu wejscia,
+ temperatura, wznawianie, bez QC
+
+---
+ drivers/power/supply/qcom_pmi632_battery.c | 204 +++++++++++++++++++--
+ 1 file changed, 191 insertions(+), 13 deletions(-)
+
+diff --git a/drivers/power/supply/qcom_pmi632_battery.c b/drivers/power/supply/qcom_pmi632_battery.c
+index d6dc4c53f..6bf819836 100644
+--- a/drivers/power/supply/qcom_pmi632_battery.c
++++ b/drivers/power/supply/qcom_pmi632_battery.c
+@@ -3,7 +3,11 @@
+  * Qualcomm PMI632 battery: SMB5 charger state/limits + QG gauge readings.
+  *
+  * The charger state machine, JEITA temperature limits and termination run in
+- * hardware. This driver only reports state and lowers the limits on request.
++ * hardware. This driver reports state, picks the input current limit for the
++ * detected source and derates the charge current by temperature.
++ *
++ * High voltage (QC) negotiation is kept off: nothing here guards the D+/D-
++ * levels it relies on, and a QC adapter was seen drifting down to 4.4 V.
+  */
+ #include <linux/bitops.h>
+ #include <linux/bits.h>
+@@ -16,6 +20,7 @@
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/power_supply.h>
++#include <linux/reboot.h>
+ #include <linux/regmap.h>
+ #include <linux/workqueue.h>
+ 
+@@ -38,8 +43,32 @@
+ #define  POWER_PATH_USB_SUSPENDED	BIT(6)
+ #define  POWER_PATH_USE_USBIN		BIT(4)
+ #define  POWER_PATH_VALID_INPUT		BIT(0)
++#define DCDC_STATUS_ICL_LOW		2	/* 100 mA */
++#define APSD_STATUS			0x307
++#define  APSD_DONE			BIT(0)
++#define APSD_RESULT			0x308
++#define  APSD_QC			GENMASK(6, 5)
++#define  APSD_CHARGER			(GENMASK(3, 1) | APSD_QC)
+ #define USBIN_CMD_IL			0x340
+ #define  USBIN_SUSPEND			BIT(0)
++#define USBIN_CMD_APSD			0x341
++#define  APSD_RERUN			BIT(0)
++#define USBIN_CMD_ICL_OVERRIDE		0x342
++#define  ICL_OVERRIDE			BIT(0)
++#define USBIN_OPTIONS_1			0x362
++#define  HVDCP_AUTH_EN			BIT(6)
++#define  HVDCP_AUTONOMOUS_EN		BIT(5)
++#define  HVDCP_EN			BIT(2)
++#define USBIN_LOAD_CFG			0x365
++#define  ICL_OVERRIDE_AFTER_APSD	BIT(4)
++#define USBIN_ICL_OPTIONS		0x366
++#define  ICL_USB3			BIT(2)
++#define  ICL_500MA			BIT(1)
++#define  ICL_HIGH_CURRENT		BIT(0)
++#define USBIN_ICL_CFG			0x370	/* 50 mA/LSB */
++#define MISC_AICL_CMD			0x644
++#define  AICL_RESTART			BIT(1)
++#define  AICL_RERUN			BIT(0)
+ 
+ enum { INHIBIT, TRICKLE, PRECHARGE, FULLON, TAPER, TERMINATE, PAUSE, DISABLE };
+ 
+@@ -54,11 +83,15 @@ enum { INHIBIT, TRICKLE, PRECHARGE, FULLON, TAPER, TERMINATE, PAUSE, DISABLE };
+ #define QG_LAST_BURST_AVG_I		0xc6
+ 
+ #define FCC_STEP_UA			50000
+-#define FCC_DEFAULT_UA			1000000
++#define ICL_CHARGER_UA			1500000
+ #define FV_BASE_UV			3600000
+ #define FV_STEP_UV			10000
+ #define FV_MIN_UV			3900000
+-#define POLL_MS				10000
++#define POLL_MS				3000
++#define STALL_POLLS			4
++#define STALL_BACKOFF_POLLS		20
++#define EMPTY_UV			3350000
++#define EMPTY_POLLS			5
+ 
+ struct pmi632_bat {
+ 	struct device *dev;
+@@ -70,7 +103,9 @@ struct pmi632_bat {
+ 	struct power_supply *bat, *usb;
+ 	struct power_supply_battery_info *info;
+ 	struct delayed_work poll;
+-	int last_status, last_online, last_health;
++	int last_status, last_online, last_health, last_source;
++	int fcc_user_ua, fcc_ua, temp_zone;
++	int stalled, backoff, empty;
+ };
+ 
+ static int bat_voltage(struct pmi632_bat *b, int *uv)
+@@ -250,6 +285,131 @@ static int bat_set_behaviour(struct pmi632_bat *b, int val)
+ 	return ret;
+ }
+ 
++/* Same or below the vendor step/JEITA table for this cell; 2 C hysteresis. */
++static const struct { int below; int ua; } fcc_temp[] = {
++	{ 0, 0 }, { 100, 400000 }, { 150, 1000000 }, { 430, 2000000 }, { 550, 500000 }, { INT_MAX, 0 },
++};
++
++static int bat_apply_fcc(struct pmi632_bat *b)
++{
++	int t, i, ua, ret = bat_temp(b, &t);
++
++	if (ret)
++		return ret;
++	for (i = 0; t >= fcc_temp[i].below; i++)
++		;
++	if (b->temp_zone >= 0 && i != b->temp_zone) {
++		int edge = fcc_temp[min(i, b->temp_zone)].below;
++
++		if (abs(i - b->temp_zone) == 1 && abs(t - edge) < 20 &&
++		    fcc_temp[i].ua > fcc_temp[b->temp_zone].ua)
++			i = b->temp_zone;
++	}
++	b->temp_zone = i;
++	ua = min(b->fcc_user_ua, fcc_temp[i].ua);
++	if (ua == b->fcc_ua)
++		return 0;
++	ret = regmap_write(b->regmap, b->chg + CHGR_FCC_CFG, ua / FCC_STEP_UA);
++	if (!ret)
++		b->fcc_ua = ua;
++	return ret;
++}
++
++enum { SRC_NONE, SRC_PENDING, SRC_PORT, SRC_CHARGER };
++
++static int usb_source(struct pmi632_bat *b, int *src)
++{
++	unsigned int st, res;
++	int on, ret = usb_online(b, &on);
++
++	if (ret)
++		return ret;
++	if (!on) {
++		*src = SRC_NONE;
++		return 0;
++	}
++	ret = regmap_read(b->regmap, b->chg + APSD_STATUS, &st);
++	if (!ret)
++		ret = regmap_read(b->regmap, b->chg + APSD_RESULT, &res);
++	if (ret)
++		return ret;
++	/*
++	 * An active USB PHY pulls D+ up, which makes a dedicated charger show
++	 * up as "other charging port". A host still reads as a standard port.
++	 */
++	*src = !(st & APSD_DONE) ? SRC_PENDING :
++	       (res & APSD_CHARGER) ? SRC_CHARGER : SRC_PORT;
++	return 0;
++}
++
++static int usb_apply_source(struct pmi632_bat *b, int src)
++{
++	bool charger = src == SRC_CHARGER;
++	int ret;
++
++	if (charger)
++		ret = regmap_write(b->regmap, b->chg + USBIN_ICL_CFG, ICL_CHARGER_UA / FCC_STEP_UA);
++	else
++		ret = regmap_update_bits(b->regmap, b->chg + USBIN_ICL_OPTIONS,
++					 ICL_USB3 | ICL_500MA, ICL_500MA);
++	if (!ret)
++		ret = regmap_assign_bits(b->regmap, b->chg + USBIN_ICL_OPTIONS,
++					 ICL_HIGH_CURRENT, charger);
++	if (!ret)
++		/* applies at once, detection results alone would keep 500 mA */
++		ret = regmap_set_bits(b->regmap, b->chg + USBIN_CMD_ICL_OVERRIDE,
++				      ICL_OVERRIDE);
++	if (!ret)
++		ret = regmap_assign_bits(b->regmap, b->chg + USBIN_LOAD_CFG,
++					 ICL_OVERRIDE_AFTER_APSD, charger);
++	if (!ret)
++		ret = regmap_set_bits(b->regmap, b->chg + MISC_AICL_CMD, AICL_RERUN);
++	return ret;
++}
++
++/* Input still marked valid while next to no current is let in. */
++static void usb_check_stall(struct pmi632_bat *b, int src)
++{
++	unsigned int icl, il;
++
++	if (b->backoff)
++		b->backoff--;
++	if (src < SRC_PORT ||
++	    regmap_read(b->regmap, b->chg + DCDC_ICL_STATUS, &icl) ||
++	    regmap_read(b->regmap, b->chg + USBIN_CMD_IL, &il) ||
++	    (il & USBIN_SUSPEND) || icl > DCDC_STATUS_ICL_LOW) {
++		b->stalled = 0;
++		return;
++	}
++	if (++b->stalled < STALL_POLLS || b->backoff)
++		return;
++	b->stalled = 0;
++	b->backoff = STALL_BACKOFF_POLLS;
++	dev_warn(b->dev, "input stalled at %u mA, restarting it\n", icl * 50);
++	/* also lets a removed adapter show, VBUS can be back-fed from VPH */
++	regmap_set_bits(b->regmap, b->chg + USBIN_CMD_IL, USBIN_SUSPEND);
++	msleep(1500);
++	regmap_clear_bits(b->regmap, b->chg + USBIN_CMD_IL, USBIN_SUSPEND);
++	msleep(200);
++	regmap_set_bits(b->regmap, b->chg + USBIN_CMD_APSD, APSD_RERUN);
++	regmap_set_bits(b->regmap, b->chg + MISC_AICL_CMD, AICL_RESTART);
++	b->last_source = SRC_NONE;
++}
++
++static void bat_check_empty(struct pmi632_bat *b, int src)
++{
++	int uv;
++
++	if (src != SRC_NONE || bat_voltage(b, &uv) || uv > EMPTY_UV) {
++		b->empty = 0;
++		return;
++	}
++	if (++b->empty == EMPTY_POLLS) {
++		dev_emerg(b->dev, "battery empty (%d mV), powering off\n", uv / 1000);
++		orderly_poweroff(true);
++	}
++}
++
+ static int bat_get(struct power_supply *psy, enum power_supply_property psp,
+ 		   union power_supply_propval *val)
+ {
+@@ -325,7 +485,8 @@ static int bat_set(struct power_supply *psy, enum power_supply_property psp,
+ 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
+ 		if (x < FCC_STEP_UA || x > b->info->constant_charge_current_max_ua)
+ 			return -EINVAL;
+-		ret = regmap_write(b->regmap, b->chg + CHGR_FCC_CFG, x / FCC_STEP_UA);
++		b->fcc_user_ua = x;
++		ret = bat_apply_fcc(b);
+ 		break;
+ 	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+ 		ret = bat_set_behaviour(b, x);
+@@ -416,8 +577,19 @@ static const struct power_supply_desc usb_desc = {
+ static void bat_poll(struct work_struct *work)
+ {
+ 	struct pmi632_bat *b = container_of(work, struct pmi632_bat, poll.work);
+-	int status, type, on, health;
+-
++	int status, type, on, health, src;
++
++	bat_apply_fcc(b);
++	if (!usb_source(b, &src)) {
++		if (src != b->last_source && (src == SRC_NONE || src >= SRC_PORT)) {
++			if (src >= SRC_PORT && !usb_apply_source(b, src))
++				dev_info(b->dev, "input: %s\n",
++					 src == SRC_CHARGER ? "charger, up to 1500 mA" : "USB port, 500 mA");
++			b->last_source = src;
++		}
++		usb_check_stall(b, src);
++		bat_check_empty(b, src);
++	}
+ 	if (!bat_state(b, &status, &type) && !usb_online(b, &on) && !bat_health(b, &health)) {
+ 		if (health != b->last_health && health != POWER_SUPPLY_HEALTH_GOOD)
+ 			dev_warn(b->dev, "battery temperature or voltage out of range\n");
+@@ -485,12 +657,18 @@ static int pmi632_bat_probe(struct platform_device *pdev)
+ 	    b->info->constant_charge_current_max_ua > 3000000)
+ 		return dev_err_probe(dev, -EINVAL, "implausible battery limits\n");
+ 
+-	/*
+-	 * No step charging or fine-grained temperature derating here, so stay
+-	 * well below what the vendor kernel uses with both of them.
+-	 */
+-	ret = regmap_write(b->regmap, b->chg + CHGR_FCC_CFG,
+-			   min(FCC_DEFAULT_UA, b->info->constant_charge_current_max_ua) / FCC_STEP_UA);
++	b->fcc_user_ua = b->info->constant_charge_current_max_ua;
++	b->fcc_ua = -1;
++	b->temp_zone = -1;
++	ret = bat_apply_fcc(b);
++	if (!ret)
++		ret = regmap_clear_bits(b->regmap, b->chg + USBIN_OPTIONS_1,
++					HVDCP_AUTH_EN | HVDCP_AUTONOMOUS_EN | HVDCP_EN);
++	if (!ret)
++		ret = regmap_read(b->regmap, b->chg + APSD_RESULT, &v);
++	/* an adapter already in QC mode must drop back to plain 5 V */
++	if (!ret && (v & APSD_QC))
++		ret = regmap_set_bits(b->regmap, b->chg + USBIN_CMD_APSD, APSD_RERUN);
+ 	if (!ret)
+ 		ret = regmap_read(b->regmap, b->chg + CHGR_FV_CFG, &v);
+ 	if (!ret && FV_BASE_UV + v * FV_STEP_UV > b->info->constant_charge_voltage_max_uv)
+-- 
+2.43.0
+

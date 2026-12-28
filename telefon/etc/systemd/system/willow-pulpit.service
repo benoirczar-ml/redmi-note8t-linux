@@ -1,0 +1,4 @@
+[Unit]
+Description=Pulpit dla telewizora (Xvfb :20)
+[Service]
+ExecStart=/usr/local/bin/willow-pulpit

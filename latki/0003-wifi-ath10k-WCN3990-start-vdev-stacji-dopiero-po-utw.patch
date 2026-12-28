@@ -1,0 +1,124 @@
+From b28a135d312f85c33099adc8675375e85772366b Mon Sep 17 00:00:00 2001
+From: benoirczar-ml <266089682+benoirczar-ml@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 18:24:15 +0100
+Subject: [PATCH 03/31] wifi: ath10k: WCN3990: start vdev stacji dopiero po
+ utworzeniu peera
+
+---
+ drivers/net/wireless/ath/ath10k/core.h |  1 +
+ drivers/net/wireless/ath/ath10k/mac.c  | 66 ++++++++++++++++++++++++++
+ 2 files changed, 67 insertions(+)
+
+diff --git a/drivers/net/wireless/ath/ath10k/core.h b/drivers/net/wireless/ath/ath10k/core.h
+index dfee43261..da81d4c87 100644
+--- a/drivers/net/wireless/ath/ath10k/core.h
++++ b/drivers/net/wireless/ath/ath10k/core.h
+@@ -591,6 +591,7 @@ struct ath10k_vif {
+ 	struct ieee80211_vif *vif;
+ 
+ 	bool is_started;
++	bool start_delayed;
+ 	bool is_up;
+ 	bool spectral_enabled;
+ 	bool ps;
+diff --git a/drivers/net/wireless/ath/ath10k/mac.c b/drivers/net/wireless/ath/ath10k/mac.c
+index 8e604697d..f99586e64 100644
+--- a/drivers/net/wireless/ath/ath10k/mac.c
++++ b/drivers/net/wireless/ath/ath10k/mac.c
+@@ -7490,6 +7490,47 @@ static void ath10k_mac_vif_stations_tid_conf(void *data,
+ 	ieee80211_queue_work(iter_data->ar->hw, &arsta->tid_config_wk);
+ }
+ 
++/* WLAN.HL.3.x refuses vdev start for a station until the BSS peer exists */
++static bool ath10k_mac_delay_vdev_start(struct ath10k *ar,
++					struct ieee80211_vif *vif)
++{
++	return QCA_REV_WCN3990(ar) && vif->type == NL80211_IFTYPE_STATION;
++}
++
++static int ath10k_mac_finish_delayed_vdev_start(struct ath10k_vif *arvif)
++{
++	struct ath10k *ar = arvif->ar;
++	struct cfg80211_chan_def def;
++	int ret;
++
++	lockdep_assert_held(&ar->conf_mutex);
++
++	ret = ath10k_mac_vif_chan(arvif->vif, &def);
++	if (ret)
++		return ret;
++
++	ret = ath10k_vdev_start(arvif, &def);
++	if (ret)
++		return ret;
++
++	arvif->start_delayed = false;
++	arvif->is_started = true;
++
++	ret = ath10k_mac_vif_setup_ps(arvif);
++	if (ret)
++		ath10k_warn(ar, "failed to update vdev %i ps: %d\n",
++			    arvif->vdev_id, ret);
++
++	if (ath10k_mac_can_set_cts_prot(arvif)) {
++		ret = ath10k_mac_set_cts_prot(arvif);
++		if (ret)
++			ath10k_warn(ar, "failed to set cts protection for vdev %d: %d\n",
++				    arvif->vdev_id, ret);
++	}
++
++	return 0;
++}
++
+ static int ath10k_sta_state(struct ieee80211_hw *hw,
+ 			    struct ieee80211_vif *vif,
+ 			    struct ieee80211_sta *sta,
+@@ -7596,6 +7637,19 @@ static int ath10k_sta_state(struct ieee80211_hw *hw,
+ 
+ 		spin_unlock_bh(&ar->data_lock);
+ 
++		if (arvif->start_delayed && !sta->tdls) {
++			ret = ath10k_mac_finish_delayed_vdev_start(arvif);
++			if (ret) {
++				ath10k_warn(ar, "failed to start vdev %i after peer create: %i\n",
++					    arvif->vdev_id, ret);
++				ath10k_peer_delete(ar, arvif->vdev_id,
++						   sta->addr);
++				ath10k_mac_dec_num_stations(arvif, sta);
++				kfree(arsta->tx_stats);
++				goto exit;
++			}
++		}
++
+ 		if (!sta->tdls)
+ 			goto exit;
+ 
+@@ -9001,6 +9055,12 @@ ath10k_mac_op_assign_vif_chanctx(struct ieee80211_hw *hw,
+ 		return -EBUSY;
+ 	}
+ 
++	if (ath10k_mac_delay_vdev_start(ar, vif)) {
++		arvif->start_delayed = true;
++		mutex_unlock(&ar->conf_mutex);
++		return 0;
++	}
++
+ 	ret = ath10k_vdev_start(arvif, &ctx->def);
+ 	if (ret) {
+ 		ath10k_warn(ar, "failed to start vdev %i addr %pM on freq %d: %d\n",
+@@ -9076,6 +9136,12 @@ ath10k_mac_op_unassign_vif_chanctx(struct ieee80211_hw *hw,
+ 		   "mac chanctx unassign ptr %p vdev_id %i\n",
+ 		   ctx, arvif->vdev_id);
+ 
++	if (arvif->start_delayed) {
++		arvif->start_delayed = false;
++		mutex_unlock(&ar->conf_mutex);
++		return;
++	}
++
+ 	WARN_ON(!arvif->is_started);
+ 
+ 	if (vif->type == NL80211_IFTYPE_MONITOR) {
+-- 
+2.43.0
+

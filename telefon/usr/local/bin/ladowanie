@@ -1,0 +1,12 @@
+#!/bin/bash
+# ladowanie [50-100] : bez liczby pokazuje stan, z liczba ustawia koniec ladowania w % (100 = bez limitu); wznawia 5 % nizej. Zostaje po restarcie (regula udev; przy starcie dziala dopiero na "change", wczesniej sterownik jeszcze sie rejestruje).
+B=/sys/class/power_supply/pmi632-battery; R=/etc/udev/rules.d/80-willow-ladowanie.rules
+if [ -n "$1" ]; then
+ [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -ge 50 ] && [ "$1" -le 100 ] || { echo "podaj liczbe 50-100"; exit 1; }
+ echo "ACTION==\"add|change\", SUBSYSTEM==\"power_supply\", KERNEL==\"pmi632-battery\", ATTR{charge_control_end_threshold}!=\"$1\", ATTR{charge_control_end_threshold}=\"$1\"" > $R
+ udevadm control --reload
+ echo "$1" > $B/charge_control_end_threshold || exit 1
+fi
+r() { cat $B/$1; }
+echo "bateria $(r capacity) %, $(($(r voltage_now)/1000)) mV, $(($(r current_now)/1000)) mA, $(($(r temp)/10)) C, stan: $(r status)"
+echo "koniec ladowania $(r charge_control_end_threshold) %, wznowienie $(r charge_control_start_threshold) %, zasilacz: $([ $(cat /sys/class/power_supply/pmi632-usb/online) = 1 ] && echo podlaczony || echo brak)"

@@ -1,0 +1,28 @@
+From 891a6038007c7d156e0370bd71d11fad0dfe66c6 Mon Sep 17 00:00:00 2001
+From: benoirczar-ml <266089682+benoirczar-ml@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 18:09:57 +0100
+Subject: [PATCH 02/31] wifi: ath10k: WCN3990: nie wysylaj quiet mode
+ (WLAN.HL.3.x pada)
+
+---
+ drivers/net/wireless/ath/ath10k/thermal.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/drivers/net/wireless/ath/ath10k/thermal.c b/drivers/net/wireless/ath/ath10k/thermal.c
+index 9bb486f8e..df736b5f0 100644
+--- a/drivers/net/wireless/ath/ath10k/thermal.c
++++ b/drivers/net/wireless/ath/ath10k/thermal.c
+@@ -133,6 +133,10 @@ void ath10k_thermal_set_throttling(struct ath10k *ar)
+ 	if (!test_bit(WMI_SERVICE_THERM_THROT, ar->wmi.svc_map))
+ 		return;
+ 
++	/* WLAN.HL.3.x advertises THERM_THROT but crashes on quiet mode */
++	if (QCA_REV_WCN3990(ar))
++		return;
++
+ 	if (!ar->wmi.ops->gen_pdev_set_quiet_mode)
+ 		return;
+ 
+-- 
+2.43.0
+

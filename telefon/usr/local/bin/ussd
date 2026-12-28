@@ -1,0 +1,41 @@
+#!/usr/bin/env python3
+# ussd.py KOD [linia 0|1] - wysyla kod USSD przez QMI Voice i czeka na odpowiedz
+import socket,struct,sys,time,subprocess
+l=[x.split() for x in subprocess.run(['qrtr-lookup'],capture_output=True,text=True).stdout.splitlines()]
+def adr(u): return [(int(x[3]),int(x[4])) for x in l if x and x[0]==str(u)][0]
+s=socket.socket(42,socket.SOCK_DGRAM); A=adr(9); t=0; T=lambda k,d:struct.pack('<BH',k,len(d))+d
+def rozb(d):
+    r={}; p=7
+    while p+3<=len(d): k,n=struct.unpack('<BH',d[p:p+3]); r[k]=d[p+3:p+3+n]; p+=3+n
+    return r
+def tekst(b):
+    dcs,n=b[0],b[1]; d=b[2:2+n]
+    return d.decode('utf-16-le' if dcs==3 else 'latin1',errors='replace')
+def pokaz(r,ind):
+    u={k:v for k,v in r.items()}
+    if ind and 0x11 in u: print('ODPOWIEDZ:',u[0x11][1:].decode('utf-16-le',errors='replace')); return True
+    for k in ((0x10,) if ind else (0x12,)):
+        if k in u: print('ODPOWIEDZ:',tekst(u[k])); return True
+    return False
+def wyslij(m,tl=b''):
+    global t; t+=1; s.sendto(struct.pack('<BHHH',0,t,m,len(tl))+tl,A); return t
+def czekaj(tx,sek):
+    k=time.time()+sek
+    while time.time()<k:
+        s.settimeout(max(.1,k-time.time()))
+        try: d,_=s.recvfrom(65536)
+        except TimeoutError: return None
+        ty,x,m,_=struct.unpack('<BHHH',d[:7]); r=rozb(d)
+        if ty==2 and x==tx: return r
+        if ty==4:
+            print('zdarzenie',hex(m)); 
+            if m in(0x3e,0x43) and pokaz(r,True): return r
+    return None
+kod=sys.argv[1].encode(); lin=int(sys.argv[2]) if len(sys.argv)>2 else 1
+r=czekaj(wyslij(0x44,T(1,bytes([lin]))),6); print('linia',lin+1,struct.unpack('<HH',r[2]))
+r=czekaj(wyslij(0x3a,T(1,bytes([1,len(kod)])+kod)),60)
+if r is None: print('brak odpowiedzi w 60 s')
+elif 2 in r:
+    print('wynik',struct.unpack('<HH',r[2]),{hex(k):v.hex() for k,v in r.items() if k in(0x10,0x15,0x16)})
+    pokaz(r,False) or czekaj(-1,15)
+wyslij(0x3c)

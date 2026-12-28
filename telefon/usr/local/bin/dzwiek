@@ -1,0 +1,37 @@
+#!/bin/bash
+# dzwiek glosnik [cicho|normalnie|pelna] | ucho | jack - wybiera wyjscie dla odtwarzania (hw:R8T,0)
+# dzwiek mik-dolny|mik-gorny|mik-jack - wybiera mikrofon do nagrywania (hw:R8T,1)
+# dzwiek graj PLIK | nagraj PLIK.wav SEKUNDY | stan | ochrona
+c() { amixer -q -c R8T cset "name='$1'" "$2" || { echo "nie przyjal: $1=$2" >&2; exit 1; }; }
+bez_wyjsc() { c 'PRI_MI2S_RX Audio Mixer MultiMedia1' 0; c 'RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia1' 0
+  for k in 'EAR_RDAC Switch' 'HPHL_RDAC Switch' 'HPHR_RDAC Switch' 'HPHL Switch' 'HPHR Switch' 'CLSH PA Switch'; do c "$k" 0; done; }
+tor() { c "RX_MACRO RX$1 MUX" AIF1_PB; c "RX INT$1_1 MIX1 INP0" RX$1; c "RX INT$1_1 INTERP" "RX INT$1_1 MIX1"; c "RX INT$1 DEM MUX" CLSH_DSM_OUT; c "RX_RX$1 Digital Volume" $2; }
+bez_mik() { for k in 'ADC1_MIXER Switch' 'ADC2_MIXER Switch' 'ADC1 Switch' 'ADC2 Switch'; do c "$k" 0; done
+  c 'MultiMedia2 Mixer TX_CODEC_DMA_TX_3' 1; c 'TX_AIF1_CAP Mixer DEC0' 1; c 'TX DEC0 MUX' SWR_MIC; c 'TX_DEC0 Volume' 84; }
+adc2() { c 'TX SMIC MUX0' ADC2; c 'ADC2_MIXER Switch' 1; c 'ADC2 MUX' $1; c 'ADC2 Switch' 1; c 'ADC2 Volume' 12; }
+case "$1" in
+  glosnik) bez_wyjsc; c 'PRI_MI2S_RX Audio Mixer MultiMedia1' 1; 
+    case "${2:-normalnie}" in cicho) set -- 1 0 40;; normalnie) set -- 3 8 56;; pelna) set -- 5 28 56;; *) echo "poziomy: cicho normalnie pelna" >&2; exit 1;; esac
+    c 'Amp Gain Volume' $1; c 'Boost Voltage' $2; c 'Digital Volume' $3;;
+  ucho) bez_wyjsc; tor 0 ${2:-80}; c RDAC3_MUX RX1; c 'EAR_RDAC Switch' 1; c 'HPHL Switch' 1; c 'CLSH PA Switch' 1; c 'RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia1' 1;;
+  jack) bez_wyjsc; tor 0 ${2:-70}; tor 1 ${2:-70}; for k in 'HPHL_RDAC Switch' 'HPHR_RDAC Switch' 'HPHL Switch' 'HPHR Switch' 'CLSH PA Switch'; do c "$k" 1; done; c 'RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia1' 1;;
+  mik-dolny) bez_mik; c 'TX SMIC MUX0' ADC0; c 'ADC1_MIXER Switch' 1; c 'ADC1 Switch' 1; c 'ADC1 Volume' 12;;
+  mik-gorny) bez_mik; adc2 INP3;;
+  mik-jack) bez_mik; adc2 INP2;;
+  graj) set -o pipefail; ffmpeg -loglevel error -nostdin -i "$2" -vn -ac 2 -ar 48000 -f s16le - | aplay -q -D plughw:R8T,0 -t raw -f S16_LE -r 48000 -c 2;;
+  nagraj) exec arecord -q -D plughw:R8T,1 -f S16_LE -r 48000 -c 2 -d "${3:-5}" "$2";;
+  stan) for k in 'Headphone Jack' 'Mic Jack'; do echo "$k: $(amixer -c R8T cget "iface=CARD,name='$k'" | grep -oE 'values=(on|off)')"; done;;
+  ochrona) python3 - <<'PY'
+import subprocess,struct
+d={}
+for _ in range(6):
+    o=subprocess.run(['amixer','-c','R8T','cget',"name='Speaker Protection Status'"],capture_output=True,text=True).stdout
+    if ': values=' not in o: raise SystemExit('nie moge odczytac stanu ochrony')
+    b=bytes(int(v,16) for v in o.split(': values=')[1].split()[0].split(','))
+    w=struct.unpack('<%di'%(len(b)//4),b); d.update({w[2+3*i]:w[3+3*i] for i in range(32) if w[2+3*i]})
+if 0x13 not in d: raise SystemExit('glosnik teraz nie gra (ochrona wlacza sie razem z dzwiekiem)')
+print('cewka: %.0f C (prog %.0f C), opor %.2f (wzorcowy %.2f)'%(d[0x13]/2**19,d[2]/2**19,d[0x12]/2**27,d[6]/2**27))
+PY
+  ;;
+  *) sed -n 2,4p "$0"; exit 1;;
+esac

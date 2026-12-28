@@ -1,0 +1,39 @@
+From 4080fecaa3e4f37e157f4e894dd5ad564aec86dc Mon Sep 17 00:00:00 2001
+From: benoirczar-ml <266089682+benoirczar-ml@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 19:54:57 +0100
+Subject: [PATCH 07/31] leds: qcom-flash: wariant PMI632 (dwa kanaly)
+
+---
+ drivers/leds/flash/leds-qcom-flash.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/drivers/leds/flash/leds-qcom-flash.c b/drivers/leds/flash/leds-qcom-flash.c
+index 4e62a210c..0ad3cdcdb 100644
+--- a/drivers/leds/flash/leds-qcom-flash.c
++++ b/drivers/leds/flash/leds-qcom-flash.c
+@@ -23,6 +23,7 @@
+ #define FLASH_SUBTYPE_REG		0x05
+ #define FLASH_SUBTYPE_3CH_PM8150_VAL	0x04
+ #define FLASH_SUBTYPE_3CH_PMI8998_VAL	0x03
++#define FLASH_SUBTYPE_2CH_PMI632_VAL	0x05
+ #define FLASH_SUBTYPE_4CH_VAL		0x07
+ 
+ #define FLASH_STS_3CH_OTST1		BIT(0)
+@@ -892,6 +893,14 @@ static int qcom_flash_led_probe(struct platform_device *pdev)
+ 				    sizeof(mvflash_3ch_pmi8998_regs), GFP_KERNEL);
+ 		if (!regs)
+ 			return -ENOMEM;
++	} else if (val == FLASH_SUBTYPE_2CH_PMI632_VAL) {
++		/* Same register layout as PM8150L, but only two channels */
++		flash_data->hw_type = QCOM_MVFLASH_3CH;
++		flash_data->max_channels = 2;
++		regs = devm_kmemdup(dev, mvflash_3ch_regs, sizeof(mvflash_3ch_regs),
++				    GFP_KERNEL);
++		if (!regs)
++			return -ENOMEM;
+ 	} else if (val == FLASH_SUBTYPE_4CH_VAL) {
+ 		flash_data->hw_type = QCOM_MVFLASH_4CH;
+ 		flash_data->max_channels = 4;
+-- 
+2.43.0
+

@@ -1,0 +1,6 @@
+linux/
+out/
+wynik/
+klucz-testowy.pem
+__pycache__/
+initramfs/bin/

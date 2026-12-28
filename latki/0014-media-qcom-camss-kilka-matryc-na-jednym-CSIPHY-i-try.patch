@@ -1,0 +1,203 @@
+From de8b430a165e30cb409c290743f5208cdffa9d74 Mon Sep 17 00:00:00 2001
+From: benoirczar-ml <266089682+benoirczar-ml@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 23:03:37 +0100
+Subject: [PATCH 14/31] media: qcom: camss: kilka matryc na jednym CSIPHY i
+ tryb combo (3ph 1.0)
+
+---
+ .../qcom/camss/camss-csiphy-3ph-1-0.c         | 23 ++++++++++++++---
+ .../media/platform/qcom/camss/camss-csiphy.c  | 18 ++++++++++++-
+ .../media/platform/qcom/camss/camss-csiphy.h  |  2 ++
+ drivers/media/platform/qcom/camss/camss.c     | 25 +++++++++++++++----
+ 4 files changed, 59 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c b/drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c
+index 638f77263..70d33be49 100644
+--- a/drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c
++++ b/drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c
+@@ -30,6 +30,7 @@
+ #define CSIPHY_3PH_LNn_TEST_IMP_HS_TERM_IMP	0xa
+ #define CSIPHY_3PH_LNn_MISC1(n)			(0x028 + 0x100 * (n))
+ #define CSIPHY_3PH_LNn_MISC1_IS_CLKLANE		BIT(2)
++#define CSIPHY_3PH_LNn_MISC1_COMBO		0x0a
+ #define CSIPHY_3PH_LNn_CFG6(n)			(0x02c + 0x100 * (n))
+ #define CSIPHY_3PH_LNn_CFG6_SWI_FORCE_INIT_EXIT	BIT(0)
+ #define CSIPHY_3PH_LNn_CFG7(n)			(0x030 + 0x100 * (n))
+@@ -1030,9 +1031,11 @@ static void csiphy_gen1_config_lanes(struct csiphy_device *csiphy,
+ 	int i, l = 0;
+ 	u8 val;
+ 
++	/* Combo mode: the clock of the second sensor comes on data lane 3 */
++
+ 	for (i = 0; i <= c->num_data; i++) {
+ 		if (i == c->num_data)
+-			l = 7;
++			l = cfg->combo_mode ? c->clk.pos * 2 : 7;
+ 		else
+ 			l = c->data[i].pos * 2;
+ 
+@@ -1069,10 +1072,19 @@ static void csiphy_gen1_config_lanes(struct csiphy_device *csiphy,
+ 		val = CSIPHY_3PH_LNn_CSI_LANE_CTRL15_SWI_SOT_SYMBOL;
+ 		writel_relaxed(val, csiphy->base +
+ 				    CSIPHY_3PH_LNn_CSI_LANE_CTRL15(l));
++
++		if (cfg->combo_mode)
++			writel_relaxed(CSIPHY_3PH_LNn_MISC1_COMBO, csiphy->base +
++				       CSIPHY_3PH_LNn_MISC1(l));
++		else if (csiphy->num_sensors > 1)
++			writel_relaxed(0, csiphy->base + CSIPHY_3PH_LNn_MISC1(l));
+ 	}
+ 
+ 	val = CSIPHY_3PH_LNn_CFG1_SWI_REC_DLY_PRG;
+-	writel_relaxed(val, csiphy->base + CSIPHY_3PH_LNn_CFG1(l));
++	writel_relaxed(val, csiphy->base +
++		       CSIPHY_3PH_LNn_CFG1(cfg->combo_mode ? 7 : l));
++	if (cfg->combo_mode)
++		writel_relaxed(0, csiphy->base + CSIPHY_3PH_LNn_CFG1(l));
+ 
+ 	if (csiphy->camss->res->version == CAMSS_660)
+ 		val = CSIPHY_3PH_LNn_CFG4_T_HS_CLK_MISS_660;
+@@ -1081,6 +1093,8 @@ static void csiphy_gen1_config_lanes(struct csiphy_device *csiphy,
+ 	writel_relaxed(val, csiphy->base + CSIPHY_3PH_LNn_CFG4(l));
+ 
+ 	val = CSIPHY_3PH_LNn_MISC1_IS_CLKLANE;
++	if (cfg->combo_mode)
++		val |= CSIPHY_3PH_LNn_MISC1_COMBO;
+ 	writel_relaxed(val, csiphy->base + CSIPHY_3PH_LNn_MISC1(l));
+ }
+ 
+@@ -1160,7 +1174,10 @@ static void csiphy_lanes_enable(struct csiphy_device *csiphy,
+ 
+ 	settle_cnt = csiphy_settle_cnt_calc(link_freq, csiphy->timer_clk_rate);
+ 
+-	val = CSIPHY_3PH_CMN_CSI_COMMON_CTRL5_CLK_ENABLE;
++	if (cfg->combo_mode)
++		val = BIT(c->clk.pos * 2);
++	else
++		val = CSIPHY_3PH_CMN_CSI_COMMON_CTRL5_CLK_ENABLE;
+ 	for (i = 0; i < c->num_data; i++)
+ 		val |= BIT(c->data[i].pos * 2);
+ 
+diff --git a/drivers/media/platform/qcom/camss/camss-csiphy.c b/drivers/media/platform/qcom/camss/camss-csiphy.c
+index cdb803843..59f03393d 100644
+--- a/drivers/media/platform/qcom/camss/camss-csiphy.c
++++ b/drivers/media/platform/qcom/camss/camss-csiphy.c
+@@ -284,7 +284,7 @@ static int csiphy_stream_on_legacy(struct csiphy_device *csiphy)
+ 
+ 	if (csiphy->base_clk_mux) {
+ 		val = readl_relaxed(csiphy->base_clk_mux);
+-		if (cfg->combo_mode && (lane_mask & 0x18) == 0x18) {
++		if (cfg->combo_mode) {
+ 			val &= ~0xf0;
+ 			val |= cfg->csid_id << 4;
+ 		} else {
+@@ -854,6 +854,22 @@ static int csiphy_link_setup(struct media_entity *entity,
+ 			     const struct media_pad *local,
+ 			     const struct media_pad *remote, u32 flags)
+ {
++	if ((local->flags & MEDIA_PAD_FL_SINK) &&
++	    (flags & MEDIA_LNK_FL_ENABLED)) {
++		struct camss_async_subdev *csd;
++		struct csiphy_device *csiphy;
++
++		if (media_pad_remote_pad_first(local))
++			return -EBUSY;
++
++		csiphy = v4l2_get_subdevdata(media_entity_to_v4l2_subdev(entity));
++		csd = media_entity_to_v4l2_subdev(remote->entity)->host_priv;
++		if (csd) {
++			csiphy->cfg.csi2 = &csd->interface.csi2;
++			csiphy->cfg.combo_mode = csd->interface.csi2.combo_mode;
++		}
++	}
++
+ 	if ((local->flags & MEDIA_PAD_FL_SOURCE) &&
+ 	    (flags & MEDIA_LNK_FL_ENABLED)) {
+ 		struct v4l2_subdev *sd;
+diff --git a/drivers/media/platform/qcom/camss/camss-csiphy.h b/drivers/media/platform/qcom/camss/camss-csiphy.h
+index 8c3319f2c..14d05a381 100644
+--- a/drivers/media/platform/qcom/camss/camss-csiphy.h
++++ b/drivers/media/platform/qcom/camss/camss-csiphy.h
+@@ -43,6 +43,7 @@ struct csiphy_lanes_cfg {
+ };
+ 
+ struct csiphy_csi2_cfg {
++	u8 combo_mode;
+ 	struct csiphy_lanes_cfg lane_cfg;
+ };
+ 
+@@ -115,6 +116,7 @@ struct csiphy_device {
+ 	struct regulator_bulk_data *supplies;
+ 	int num_supplies;
+ 	struct csiphy_config cfg;
++	unsigned int num_sensors;
+ 	struct v4l2_mbus_framefmt fmt[MSM_CSIPHY_PADS_NUM];
+ 	const struct csiphy_subdev_resources *res;
+ 	struct csiphy_device_regs *regs;
+diff --git a/drivers/media/platform/qcom/camss/camss.c b/drivers/media/platform/qcom/camss/camss.c
+index 0d4df55ab..fe99c3e94 100644
+--- a/drivers/media/platform/qcom/camss/camss.c
++++ b/drivers/media/platform/qcom/camss/camss.c
+@@ -4710,6 +4710,9 @@ static int camss_parse_endpoint_node(struct device *dev,
+ 	lncfg->clk.pol = mipi_csi2->lane_polarities[0];
+ 	lncfg->num_data = mipi_csi2->num_data_lanes;
+ 
++	/* In combo mode data lane 3 is the clock lane of a second sensor */
++	csd->interface.csi2.combo_mode = lncfg->clk.pos == 3;
++
+ 	lncfg->data = devm_kzalloc_objs(dev, *lncfg->data, lncfg->num_data);
+ 	if (!lncfg->data)
+ 		return -ENOMEM;
+@@ -5200,7 +5203,9 @@ static int camss_subdev_notifier_bound(struct v4l2_async_notifier *async,
+ 	struct csiphy_device *csiphy = &camss->csiphy[id];
+ 
+ 	csiphy->cfg.csi2 = &csd->interface.csi2;
+-	subdev->host_priv = csiphy;
++	csiphy->cfg.combo_mode = csd->interface.csi2.combo_mode;
++	csiphy->num_sensors++;
++	subdev->host_priv = csd;
+ 
+ 	return 0;
+ }
+@@ -5212,14 +5217,18 @@ static int camss_subdev_notifier_complete(struct v4l2_async_notifier *async)
+ 	struct v4l2_subdev *sd;
+ 
+ 	list_for_each_entry(sd, &v4l2_dev->subdevs, list) {
+-		struct csiphy_device *csiphy = sd->host_priv;
++		struct camss_async_subdev *csd = sd->host_priv;
+ 		struct media_entity *input, *sensor;
++		struct csiphy_device *csiphy;
+ 		unsigned int i;
++		u32 flags;
+ 		int ret;
+ 
+-		if (!csiphy)
++		if (!csd)
+ 			continue;
+ 
++		csiphy = &camss->csiphy[csd->interface.csiphy_id];
++
+ 		input = &csiphy->subdev.entity;
+ 		sensor = &sd->entity;
+ 
+@@ -5233,9 +5242,15 @@ static int camss_subdev_notifier_complete(struct v4l2_async_notifier *async)
+ 			return -EINVAL;
+ 		}
+ 
++		/*
++		 * Several sensors may share a CSIPHY through an external
++		 * switch or combo mode, let userspace select one of them.
++		 */
++		flags = csiphy->num_sensors > 1 ? 0 :
++			MEDIA_LNK_FL_IMMUTABLE | MEDIA_LNK_FL_ENABLED;
++
+ 		ret = media_create_pad_link(sensor, i, input,
+-					    MSM_CSIPHY_PAD_SINK,
+-					    MEDIA_LNK_FL_IMMUTABLE | MEDIA_LNK_FL_ENABLED);
++					    MSM_CSIPHY_PAD_SINK, flags);
+ 		if (ret < 0) {
+ 			camss_link_err(camss, sensor->name, input->name, ret);
+ 			return ret;
+-- 
+2.43.0
+

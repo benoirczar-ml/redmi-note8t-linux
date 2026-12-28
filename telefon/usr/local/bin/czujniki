@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""czujniki lista | czujniki NAZWA [sekundy] [Hz] | czujniki polozenie (0/90/180/270 = obrot telefonu w prawo, plasko) - klient uslugi czujnikow w ADSP (QMI 400 przez QRTR)"""
+import socket, struct, subprocess, sys, time
+TYPY = ['accel', 'gyro', 'mag', 'proximity', 'ambient_light', 'sensor_temperature', 'gravity', 'rotv', 'game_rv', 'geomag_rv',
+        'device_orient', 'tilt', 'pickup', 'sig_motion', 'pedometer', 'sar', 'motion_detect', 'registry', 'interrupt', 'timer']
+def vi(n):
+    o = b''
+    while n > 127: o += bytes([n & 127 | 128]); n >>= 7
+    return o + bytes([n])
+def pb(nr, v, typ=None):
+    if isinstance(v, (bytes, str)): v = v.encode() if isinstance(v, str) else v; return vi(nr << 3 | 2) + vi(len(v)) + v
+    if typ == 'f64': return vi(nr << 3 | 1) + struct.pack('<Q', v)
+    if typ == 'f32': return vi(nr << 3 | 5) + struct.pack('<I', v)
+    if typ == 'fl': return vi(nr << 3 | 5) + struct.pack('<f', v)
+    return vi(nr << 3) + vi(v)
+def rozbierz(b):
+    i, o = 0, []
+    def w():
+        nonlocal i; r = s = 0
+        while True:
+            c = b[i]; i += 1; r |= (c & 127) << s; s += 7
+            if c < 128: return r
+    while i < len(b):
+        k = w(); t = k & 7
+        if t == 0: v = w()
+        elif t == 1: v = struct.unpack_from('<Q', b, i)[0]; i += 8
+        elif t == 5: v = b[i:i + 4]; i += 4
+        else: n = w(); v = b[i:i + n]; i += n
+        o.append((k >> 3, v))
+    return o
+class Klient:
+    def __init__(s):
+        for l in subprocess.run(['qrtr-lookup'], capture_output=True, text=True).stdout.splitlines():
+            p = l.split()
+            if p and p[0] == '400': s.adres = (int(p[3]), int(p[4])); break
+        else: sys.exit('usluga czujnikow (QMI 400) niedostepna - czy ADSP dziala?')
+        s.g = socket.socket(socket.AF_QIPCRTR, socket.SOCK_DGRAM); s.nr = 0
+    def pros(s, suid, msg, tresc=b''):
+        std = pb(2, tresc) if tresc else b''
+        z = pb(1, pb(1, suid[0], 'f64') + pb(2, suid[1], 'f64')) + pb(2, msg, 'f32') + pb(3, pb(1, 1) + pb(2, 0)) + pb(4, std)
+        s.nr += 1; d = b'\x01' + struct.pack('<HH', len(z) + 2, len(z)) + z
+        s.g.sendto(struct.pack('<BHHH', 0, s.nr, 0x20, len(d)) + d, s.adres)
+    def zdarzenia(s, czas):
+        kon = time.time() + czas
+        while (r := kon - time.time()) > 0:
+            s.g.settimeout(r)
+            try: d = s.g.recv(65536)
+            except (TimeoutError, socket.timeout): return
+            typ, _, msg, _ = struct.unpack_from('<BHHH', d); i = 7
+            while i < len(d):
+                t, n = struct.unpack_from('<BH', d, i); v = d[i + 3:i + 3 + n]; i += 3 + n
+                if typ == 2 and t == 2 and v[:2] != b'\0\0': print('odmowa QMI', v.hex(), file=sys.stderr)
+                if typ == 4 and t == 2:
+                    m = rozbierz(v[2:]); suid = tuple(x for _, x in rozbierz(m[0][1]))
+                    for nr, e in m:
+                        if nr == 2: e = dict(rozbierz(e)); yield suid, struct.unpack('<I', e[1])[0], e.get(2, 0), e.get(3, b'')
+    def szukaj(s, typy, czas=1.5):
+        for t in typy: s.pros((0xabababababababab,) * 2, 512, pb(1, t) + pb(2, 1))
+        o = {}
+        for _, msg, _, p in s.zdarzenia(czas):
+            if msg != 768: continue
+            p = rozbierz(p); n = p[0][1].decode(); su = [tuple(x for _, x in rozbierz(v)) for k, v in p if k == 2]
+            if su or n not in o: o[n] = su
+            if len([1 for v in o.values() if v]) == len(typy): break
+        return o
+if __name__ == '__main__':
+    k = Klient(); a = sys.argv[1:] or ['lista']
+    if a[0] == 'lista':
+        o = k.szukaj(TYPY, 2.5)
+        for t in TYPY: print(f'{t:20}', ' '.join('%016x%016x' % (h, l) for l, h in o.get(t, [])) or '-')
+    elif a[0] == 'polozenie':
+        su = k.szukaj(['accel']).get('accel') or sys.exit('brak akcelerometru')
+        k.pros(su[0], 513, pb(1, 25.0, 'fl')); n = 0
+        for _, msg, _, p in k.zdarzenia(2):
+            if msg != 1025: continue
+            x, y, z = struct.unpack('<3f', dict(rozbierz(p))[1][:12]); n += 1
+            if n == 4: break
+        else: sys.exit('akcelerometr milczy')
+        print('plasko' if max(abs(x), abs(y)) < 4 else (0 if y > 0 else 180) if abs(y) > abs(x) else 270 if x > 0 else 90, '%.2f %.2f %.2f' % (x, y, z))
+    else:
+        su = k.szukaj([a[0]]).get(a[0]) or sys.exit(f'brak czujnika {a[0]}')
+        czas = float(a[1]) if len(a) > 1 else 3; hz = float(a[2]) if len(a) > 2 else 10
+        if a[0] in ('proximity', 'ambient_light', 'device_orient', 'tilt', 'pickup', 'sig_motion', 'sar', 'motion_detect', 'pedometer') and a[0] != 'ambient_light': k.pros(su[0], 514)
+        else: k.pros(su[0], 513, pb(1, hz, 'fl'))
+        for _, msg, ts, p in k.zdarzenia(czas):
+            m = rozbierz(p); f = []
+            for nr, v in m:
+                if nr == 1 and isinstance(v, bytes): f += struct.unpack(f'<{len(v) // 4}f', v[:len(v) // 4 * 4])
+            print(msg, ' '.join('%8.3f' % x for x in f) if msg in (1025,) else [(n, v.hex() if isinstance(v, bytes) else v) for n, v in m], flush=True)

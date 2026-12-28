@@ -1,0 +1,9 @@
+#!/usr/bin/env python3
+# odczyt rejestrow DSI/INTF: zdrowy obraz to LANE 1f00, FIFO 1010, ok. 60 klatek/s
+import mmap,os,struct,time,collections
+f=os.open('/dev/mem',os.O_RDONLY|os.O_SYNC)
+d=mmap.mmap(f,0x1000,mmap.MAP_SHARED,mmap.PROT_READ,offset=0x5e94000);i=mmap.mmap(f,0x1000,mmap.MAP_SHARED,mmap.PROT_READ,offset=0x5e6b000)
+r=lambda m,o:struct.unpack('<I',m[o:o+4])[0]
+a,t=r(i,0x8ac),time.time();L=collections.Counter();F=collections.Counter()
+while time.time()-t<2:L['%x'%r(d,0xa8)]+=1;F['%x'%r(d,0xc)]+=1;time.sleep(.002)
+print('klatek/s %.1f'%((r(i,0x8ac)-a)/(time.time()-t)),'LANE',L.most_common(4),'FIFO',F.most_common(4),'LANE_CTRL %x VID_CFG0 %x INTF_CFG %x'%(r(d,0xac),r(d,0x10),r(i,0x804)))

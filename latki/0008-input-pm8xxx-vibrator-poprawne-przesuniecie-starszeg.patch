@@ -1,0 +1,26 @@
+From 40fa4e90ee56b63c82b5f69b77c135d2e41c2bc1 Mon Sep 17 00:00:00 2001
+From: benoirczar-ml <266089682+benoirczar-ml@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 20:04:31 +0100
+Subject: [PATCH 08/31] input: pm8xxx-vibrator: poprawne przesuniecie starszego
+ bajtu napiecia (PMI632)
+
+---
+ drivers/input/misc/pm8xxx-vibrator.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/input/misc/pm8xxx-vibrator.c b/drivers/input/misc/pm8xxx-vibrator.c
+index 03a77443e..20e8d38f7 100644
+--- a/drivers/input/misc/pm8xxx-vibrator.c
++++ b/drivers/input/misc/pm8xxx-vibrator.c
+@@ -118,7 +118,7 @@ static int pm8xxx_vib_set(struct pm8xxx_vib *vib, bool on)
+ 	vib->reg_vib_drv = val;
+ 
+ 	if (regs->drv2_mask) {
+-		val = vib->level << regs->drv2_shift;
++		val = vib->level >> regs->drv2_shift;
+ 		rc = regmap_write_bits(vib->regmap, vib->drv2_addr,
+ 				regs->drv2_mask, on ? val : 0);
+ 		if (rc < 0)
+-- 
+2.43.0
+

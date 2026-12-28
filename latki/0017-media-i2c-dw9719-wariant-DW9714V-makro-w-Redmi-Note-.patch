@@ -1,0 +1,80 @@
+From 67071dbac168e96b495ecd04de40e2439162d88e Mon Sep 17 00:00:00 2001
+From: benoirczar-ml <266089682+benoirczar-ml@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 23:14:56 +0100
+Subject: [PATCH 17/31] media: i2c: dw9719: wariant DW9714V (makro w Redmi Note
+ 8T)
+
+---
+ drivers/media/i2c/dw9719.c | 21 +++++++++++++++++++++
+ 1 file changed, 21 insertions(+)
+
+diff --git a/drivers/media/i2c/dw9719.c b/drivers/media/i2c/dw9719.c
+index 5d5da0439..4583fe5e0 100644
+--- a/drivers/media/i2c/dw9719.c
++++ b/drivers/media/i2c/dw9719.c
+@@ -72,6 +72,13 @@
+ #define DW9800K_MODE_SAC_SHIFT		6
+ #define DW9800K_DEFAULT_VCM_FREQ		0x10
+ 
++#define DW9714V_ADVANCED_MODE		CCI_REG8(0xed)
++#define DW9714V_ADVANCED_MODE_ON	0xab
++#define DW9714V_MODE			0x84
++#define DW9714V_DEFAULT_VCM_FREQ	0x01
++#define DW9714V_VCM_PRELOAD		CCI_REG8(8)
++#define DW9714V_DEFAULT_PRELOAD		0x02
++
+ #define to_dw9719_device(x) container_of(x, struct dw9719_device, sd)
+ 
+ enum dw9719_model {
+@@ -79,6 +86,7 @@ enum dw9719_model {
+ 	DW9719,
+ 	DW9761,
+ 	DW9800K,
++	DW9714V,
+ };
+ 
+ struct dw9719_device {
+@@ -144,6 +152,9 @@ static int dw9719_power_up(struct dw9719_device *dw9719, bool detect)
+ 			dw9719->sac_mode = DW9800K_DEFAULT_SAC;
+ 			dw9719->vcm_freq = DW9800K_DEFAULT_VCM_FREQ;
+ 			goto props;
++		case DW9714V:
++			dw9719->vcm_freq = DW9714V_DEFAULT_VCM_FREQ;
++			goto props;
+ 		default:
+ 			break;
+ 		}
+@@ -194,6 +205,14 @@ static int dw9719_power_up(struct dw9719_device *dw9719, bool detect)
+ 			  dw9719->sac_mode << DW9800K_MODE_SAC_SHIFT, &ret);
+ 		cci_write(dw9719->regmap, DW9719_VCM_FREQ, dw9719->vcm_freq, &ret);
+ 		break;
++	case DW9714V:
++		cci_write(dw9719->regmap, DW9714V_ADVANCED_MODE,
++			  DW9714V_ADVANCED_MODE_ON, &ret);
++		cci_write(dw9719->regmap, DW9719_MODE, DW9714V_MODE, &ret);
++		cci_write(dw9719->regmap, DW9719_VCM_FREQ, dw9719->vcm_freq, &ret);
++		cci_write(dw9719->regmap, DW9714V_VCM_PRELOAD,
++			  DW9714V_DEFAULT_PRELOAD, &ret);
++		break;
+ 	case DW9718S:
+ 		/* Datasheet says [OCP/UVLO] should be disabled below 2.5V */
+ 		dw9719->sac_mode &= DW9718S_CONTROL_SAC_MASK;
+@@ -444,6 +463,7 @@ static const struct i2c_device_id dw9719_id_table[] = {
+ 	{ .name = "dw9719", .driver_data = (kernel_ulong_t)DW9719 },
+ 	{ .name = "dw9761", .driver_data = (kernel_ulong_t)DW9761 },
+ 	{ .name = "dw9800k", .driver_data = (kernel_ulong_t)DW9800K },
++	{ .name = "dw9714v", .driver_data = (kernel_ulong_t)DW9714V },
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(i2c, dw9719_id_table);
+@@ -453,6 +473,7 @@ static const struct of_device_id dw9719_of_table[] = {
+ 	{ .compatible = "dongwoon,dw9719", .data = (const void *)DW9719 },
+ 	{ .compatible = "dongwoon,dw9761", .data = (const void *)DW9761 },
+ 	{ .compatible = "dongwoon,dw9800k", .data = (const void *)DW9800K },
++	{ .compatible = "dongwoon,dw9714v", .data = (const void *)DW9714V },
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(of, dw9719_of_table);
+-- 
+2.43.0
+

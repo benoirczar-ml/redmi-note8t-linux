@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+# Czytnik NFC bez dodatkowych pakietow: generic netlink "nfc" jadra.
+# uzycie: nfc_czytaj.py [sekundy]
+import socket, struct, sys, time, os
+s=socket.socket(16,socket.SOCK_RAW,16); s.bind((0,0)); s.settimeout(5); seq=0
+A=lambda t,d:struct.pack('HH',4+len(d),t)+d+b'\0'*(-len(d)%4)
+U=lambda v:struct.pack('I',v)
+def at(b):
+    r=[]
+    while len(b)>=4:
+        l,t=struct.unpack('HH',b[:4])
+        if l<4: break
+        r.append((t&0x3fff,b[4:l])); b=b[(l+3)&~3:]
+    return r
+def wez():
+    d=s.recv(65536); o=[]
+    while len(d)>=16:
+        l,t,f,q,p=struct.unpack('IHHII',d[:16]); o.append((t,q,d[16:l])); d=d[(l+3)&~3:]
+    return o
+def zap(fam,cmd,attrs=b'',dump=False):
+    global seq; seq+=1
+    b=struct.pack('BBH',cmd,1,0)+attrs
+    s.send(struct.pack('IHHII',16+len(b),fam,0x301 if dump else 5,seq,0)+b)
+    w=[]
+    while True:
+        for t,q,d in wez():
+            if q!=seq: continue
+            if t==2:
+                e=struct.unpack('i',d[:4])[0]
+                if e: raise OSError(-e,os.strerror(-e))
+                return w
+            if t==3: return w
+            w.append(at(d[4:]))
+P={1:'Jewel',2:'MIFARE',3:'FeliCa',4:'ISO14443-A',5:'NFC-DEP',6:'ISO14443-B',7:'ISO15693'}
+nazwy=lambda v:[n for b,n in P.items() if v>>b&1]
+r=dict(zap(16,3,A(2,b'nfc\0'))[0]); F=struct.unpack('H',r[1])[0]
+grp=[struct.unpack('I',dict(at(d))[2])[0] for _,d in at(r[7])]
+for g in grp: s.setsockopt(270,1,g)
+dev=dict(zap(F,1,dump=True)[0]); i=struct.unpack('I',dev[1])[0]; pr=struct.unpack('I',dev[3])[0]
+print('uklad',dev[2][:-1].decode(),'obsluguje',nazwy(pr),flush=True)
+try: zap(F,2,A(1,U(i))); print('wlaczony',flush=True)
+except OSError as e:
+    if e.errno!=114: print('wlaczenie:',e); sys.exit(1)
+kon=time.time()+float(sys.argv[1] if len(sys.argv)>1 else 20); ile=0
+try:
+    zap(F,6,A(1,U(i))+A(3,U(pr))); print('szukam karty...',flush=True)
+    while time.time()<kon:
+        s.settimeout(max(0.1,kon-time.time()))
+        try: m=wez()
+        except TimeoutError: break
+        for t,q,d in m:
+            if t==F and d[0]==9:
+                for k in zap(F,8,A(1,U(i)),dump=True):
+                    k=dict(k); ile+=1
+                    print('KARTA',nazwy(struct.unpack('I',k.get(3,U(0)))[0]),'dlugosc UID',len(k.get(7,b'')),'bajtow',flush=True)
+                time.sleep(1)
+                try: zap(F,6,A(1,U(i))+A(3,U(pr)))
+                except OSError as e: print('ponowne szukanie:',e); kon=0
+finally:
+    s.settimeout(5)
+    for c in (7,3):
+        try: zap(F,c,A(1,U(i)))
+        except OSError as e: print('komenda',c,e)
+print('koniec, kart:',ile)

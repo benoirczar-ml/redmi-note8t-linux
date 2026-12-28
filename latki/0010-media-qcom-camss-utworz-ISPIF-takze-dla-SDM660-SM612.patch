@@ -1,0 +1,27 @@
+From 65c981ff936d934abb2eb4e18d77848b6a8af98d Mon Sep 17 00:00:00 2001
+From: benoirczar-ml <266089682+benoirczar-ml@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 22:25:53 +0100
+Subject: [PATCH 10/31] media: qcom: camss: utworz ISPIF takze dla
+ SDM660/SM6125
+
+---
+ drivers/media/platform/qcom/camss/camss.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/media/platform/qcom/camss/camss.c b/drivers/media/platform/qcom/camss/camss.c
+index f8e5cf9f3..0d4df55ab 100644
+--- a/drivers/media/platform/qcom/camss/camss.c
++++ b/drivers/media/platform/qcom/camss/camss.c
+@@ -5446,7 +5446,8 @@ static int camss_probe(struct platform_device *pdev)
+ 	if (camss->res->version == CAMSS_8x16 ||
+ 	    camss->res->version == CAMSS_8x39 ||
+ 	    camss->res->version == CAMSS_8x53 ||
+-	    camss->res->version == CAMSS_8x96) {
++	    camss->res->version == CAMSS_8x96 ||
++	    camss->res->version == CAMSS_660) {
+ 		camss->ispif = devm_kzalloc_objs(dev, *camss->ispif, 1);
+ 		if (!camss->ispif)
+ 			return -ENOMEM;
+-- 
+2.43.0
+

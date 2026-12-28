@@ -1,0 +1,10 @@
+ctrl_interface=DIR=/run/wpa_supplicant
+update_config=0
+country=PL
+
+network={
+	ssid="NAZWA_SIECI"
+	psk="HASLO"
+	key_mgmt=WPA-PSK WPA-PSK-SHA256
+	ieee80211w=1
+}

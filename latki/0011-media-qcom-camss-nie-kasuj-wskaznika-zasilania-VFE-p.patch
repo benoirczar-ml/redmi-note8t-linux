@@ -1,0 +1,29 @@
+From 232a2ded8dfc9b75b3817439d4a82773f445fe09 Mon Sep 17 00:00:00 2001
+From: benoirczar-ml <266089682+benoirczar-ml@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 22:25:53 +0100
+Subject: [PATCH 11/31] media: qcom: camss: nie kasuj wskaznika zasilania VFE
+ przy zagniezdzonym wylaczeniu
+
+---
+ drivers/media/platform/qcom/camss/camss-vfe.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/media/platform/qcom/camss/camss-vfe.c b/drivers/media/platform/qcom/camss/camss-vfe.c
+index ad09593f5..62864c727 100644
+--- a/drivers/media/platform/qcom/camss/camss-vfe.c
++++ b/drivers/media/platform/qcom/camss/camss-vfe.c
+@@ -877,8 +877,10 @@ void vfe_pm_domain_off(struct vfe_device *vfe)
+ 	if (!vfe->genpd)
+ 		return;
+ 
++	/* The link is reference counted: ISPIF reset nests on/off calls inside
++	 * an active VFE session, so the pointer must stay valid here.
++	 */
+ 	device_link_del(vfe->genpd_link);
+-	vfe->genpd_link = NULL;
+ }
+ 
+ /*
+-- 
+2.43.0
+

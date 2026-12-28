@@ -1,0 +1,25 @@
+From 194a09a25e8c432ae7d4077aecacecf95b2a9026 Mon Sep 17 00:00:00 2001
+From: benoirczar-ml <266089682+benoirczar-ml@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 23:03:37 +0100
+Subject: [PATCH 15/31] media: i2c: ov02a10: nieobowiazkowy pin reset
+
+---
+ drivers/media/i2c/ov02a10.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/media/i2c/ov02a10.c b/drivers/media/i2c/ov02a10.c
+index 5a61787ad..906ed7201 100644
+--- a/drivers/media/i2c/ov02a10.c
++++ b/drivers/media/i2c/ov02a10.c
+@@ -897,7 +897,7 @@ static int ov02a10_probe(struct i2c_client *client)
+ 		return dev_err_probe(dev, PTR_ERR(ov02a10->pd_gpio),
+ 				     "failed to get powerdown-gpios\n");
+ 
+-	ov02a10->rst_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
++	ov02a10->rst_gpio = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_HIGH);
+ 	if (IS_ERR(ov02a10->rst_gpio))
+ 		return dev_err_probe(dev, PTR_ERR(ov02a10->rst_gpio),
+ 				     "failed to get reset-gpios\n");
+-- 
+2.43.0
+

@@ -1,0 +1,54 @@
+From e99e77c8d9c33a7646f1abe1ee4a98f15db416b6 Mon Sep 17 00:00:00 2001
+From: benoirczar-ml <266089682+benoirczar-ml@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 01:37:59 +0100
+Subject: [PATCH 21/31] ASoC: codecs: wcd937x-sdw: nie pisz poza tablice
+ kanalow
+
+---
+ sound/soc/codecs/wcd937x-sdw.c | 21 +++++++++++++++------
+ 1 file changed, 15 insertions(+), 6 deletions(-)
+
+diff --git a/sound/soc/codecs/wcd937x-sdw.c b/sound/soc/codecs/wcd937x-sdw.c
+index 575495187..575eb136a 100644
+--- a/sound/soc/codecs/wcd937x-sdw.c
++++ b/sound/soc/codecs/wcd937x-sdw.c
+@@ -1004,21 +1004,30 @@ static int wcd9370_probe(struct sdw_slave *pdev,
+ 		master_ch_mask_size = of_property_count_u8_elems(dev->of_node,
+ 								 "qcom,tx-channel-mapping");
+ 
+-		if (master_ch_mask_size)
+-			ret = of_property_read_u8_array(dev->of_node, "qcom,tx-channel-mapping",
+-							master_ch_mask, master_ch_mask_size);
++		if (master_ch_mask_size > 0)
++			ret = of_property_read_variable_u8_array(dev->of_node,
++								 "qcom,tx-channel-mapping",
++								 master_ch_mask, 1,
++								 ARRAY_SIZE(master_ch_mask));
+ 	} else {
+ 		master_ch_mask_size = of_property_count_u8_elems(dev->of_node,
+ 								 "qcom,rx-channel-mapping");
+ 
+-		if (master_ch_mask_size)
+-			ret = of_property_read_u8_array(dev->of_node, "qcom,rx-channel-mapping",
+-							master_ch_mask, master_ch_mask_size);
++		if (master_ch_mask_size > 0)
++			ret = of_property_read_variable_u8_array(dev->of_node,
++								 "qcom,rx-channel-mapping",
++								 master_ch_mask, 1,
++								 ARRAY_SIZE(master_ch_mask));
+ 	}
+ 
+ 	if (ret < 0)
+ 		dev_info(dev, "Static channel mapping not specified using device channel maps\n");
+ 
++	/* The device tree may list more channels than the tables below hold */
++	master_ch_mask_size = clamp_t(int, master_ch_mask_size, 0,
++				      wcd->is_tx ? ARRAY_SIZE(wcd937x_sdw_tx_ch_info) :
++						   ARRAY_SIZE(wcd937x_sdw_rx_ch_info));
++
+ 	if (wcd->is_tx) {
+ 		pdev->prop.source_ports = GENMASK(WCD937X_MAX_TX_SWR_PORTS, 0);
+ 		pdev->prop.src_dpn_prop = wcd937x_dpn_prop;
+-- 
+2.43.0
+

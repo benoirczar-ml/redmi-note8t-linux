@@ -1,0 +1,9 @@
+# OriginalName jest potrzebne: bez niego WiFi Direct dostaje adres od wlan0
+[Match]
+Driver=ath10k_snoc
+OriginalName=wlan0
+[Link]
+MACAddressPolicy=none
+# bez tej linii adres jest losowy przy kazdym starcie; wpisz MAC swojego telefonu
+#MACAddress=
+NamePolicy=

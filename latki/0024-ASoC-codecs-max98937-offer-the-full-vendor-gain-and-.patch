@@ -1,0 +1,40 @@
+From 6a7e97d2f86f656ea40b1fd817d883383175ada6 Mon Sep 17 00:00:00 2001
+From: benoirczar-ml <266089682+benoirczar-ml@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 17:09:39 +0100
+Subject: [PATCH 24/31] ASoC: codecs: max98937: offer the full vendor gain and
+ boost voltage
+
+The start-up values stay low. With the DSM protection running the vendor settings keep the coil of the Redmi Note 8T speaker at 82 degrees C under continuous full-scale noise, below the 95 degrees C limit.
+---
+ sound/soc/codecs/max98937.c | 8 +++++---
+ 1 file changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/sound/soc/codecs/max98937.c b/sound/soc/codecs/max98937.c
+index 499cc3bef..8de9c0365 100644
+--- a/sound/soc/codecs/max98937.c
++++ b/sound/soc/codecs/max98937.c
+@@ -7,8 +7,8 @@
+  * module of the Xiaomi Redmi Note 8T.
+  *
+  * The vendor system relies on a speaker protection algorithm on the DSP. This
+- * driver cannot tell if it is running, so boost voltage and output gain are
+- * kept well below the vendor values.
++ * driver cannot tell if it is running, so boost voltage and output gain start
++ * well below the vendor values.
+  */
+ #include <linux/delay.h>
+ #include <linux/gpio/consumer.h>
+@@ -185,7 +185,9 @@ static const DECLARE_TLV_DB_SCALE(max98937_gain_tlv, 300, 300, 0);
+ 
+ static const struct snd_kcontrol_new max98937_controls[] = {
+ 	SOC_SINGLE_TLV("Digital Volume", MAX98937_AMP_VOL, 0, 0x40, 0, max98937_digital_tlv),
+-	SOC_SINGLE_TLV("Amp Gain Volume", MAX98937_SPK_GAIN, 0, 2, 0, max98937_gain_tlv),
++	SOC_SINGLE_TLV("Amp Gain Volume", MAX98937_SPK_GAIN, 0, 5, 0, max98937_gain_tlv),
++	/* 0x1c is the vendor setting, only safe with speaker protection */
++	SOC_SINGLE("Boost Voltage", MAX98937_BOOST_VOLTAGE, 0, 0x1c, 0),
+ };
+ 
+ static const struct snd_soc_dapm_widget max98937_widgets[] = {
+-- 
+2.43.0
+

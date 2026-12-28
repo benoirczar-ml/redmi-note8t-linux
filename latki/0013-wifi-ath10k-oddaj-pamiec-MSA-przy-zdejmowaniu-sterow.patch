@@ -1,0 +1,67 @@
+From 852d0e94e9611268f00f487ebed546dc3106db47 Mon Sep 17 00:00:00 2001
+From: benoirczar-ml <266089682+benoirczar-ml@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 22:56:24 +0100
+Subject: [PATCH 13/31] wifi: ath10k: oddaj pamiec MSA przy zdejmowaniu
+ sterownika
+
+---
+ drivers/net/wireless/ath/ath10k/qmi.c | 14 +++++++++++++-
+ drivers/net/wireless/ath/ath10k/qmi.h |  1 +
+ 2 files changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/net/wireless/ath/ath10k/qmi.c b/drivers/net/wireless/ath/ath10k/qmi.c
+index 08a64f737..6ef1c5cf1 100644
+--- a/drivers/net/wireless/ath/ath10k/qmi.c
++++ b/drivers/net/wireless/ath/ath10k/qmi.c
+@@ -99,6 +99,8 @@ static int ath10k_qmi_setup_msa_permissions(struct ath10k_qmi *qmi)
+ 			goto err_unmap;
+ 	}
+ 
++	qmi->msa_mapped = true;
++
+ 	return 0;
+ 
+ err_unmap:
+@@ -111,9 +113,11 @@ static void ath10k_qmi_remove_msa_permission(struct ath10k_qmi *qmi)
+ {
+ 	int i;
+ 
+-	if (qmi->msa_fixed_perm)
++	if (qmi->msa_fixed_perm || !qmi->msa_mapped)
+ 		return;
+ 
++	qmi->msa_mapped = false;
++
+ 	for (i = 0; i < qmi->nr_mem_region; i++)
+ 		ath10k_qmi_unmap_msa_permission(qmi, &qmi->mem_region[i]);
+ }
+@@ -1141,6 +1145,14 @@ int ath10k_qmi_deinit(struct ath10k *ar)
+ 	qmi_handle_release(&qmi->qmi_hdl);
+ 	cancel_work_sync(&qmi->event_work);
+ 	destroy_workqueue(qmi->event_wq);
++
++	/*
++	 * The WLFW service may still be up (or the modem crashed and not yet
++	 * restarted), so no server exit event has returned the MSA region.
++	 * Take it back here, otherwise the next probe cannot assign it.
++	 */
++	ath10k_qmi_remove_msa_permission(qmi);
++
+ 	kfree(qmi);
+ 	ar_snoc->qmi = NULL;
+ 
+diff --git a/drivers/net/wireless/ath/ath10k/qmi.h b/drivers/net/wireless/ath/ath10k/qmi.h
+index 0816eb4e4..f9638072a 100644
+--- a/drivers/net/wireless/ath/ath10k/qmi.h
++++ b/drivers/net/wireless/ath/ath10k/qmi.h
+@@ -107,6 +107,7 @@ struct ath10k_qmi {
+ 	char fw_build_timestamp[MAX_TIMESTAMP_LEN + 1];
+ 	struct ath10k_qmi_cal_data cal_data[MAX_NUM_CAL_V01];
+ 	bool msa_fixed_perm;
++	bool msa_mapped;
+ 	bool no_msa_ready_indicator;
+ 	enum ath10k_qmi_state state;
+ };
+-- 
+2.43.0
+

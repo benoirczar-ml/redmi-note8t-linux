@@ -1,0 +1,28 @@
+#!/bin/bash
+# pilnuje modemu (nosi WiFi) i wlan0; najwyzej 3 proby na 15 minut, potem cisza do uplywu tego czasu
+P=$(for r in /sys/class/remoteproc/*; do [ "$(cat $r/name)" = modem ] && echo $r; done)
+proby=(); brak=0; cicho=0
+wolno() { local t=$SECONDS n=() x; for x in "${proby[@]}"; do (( t-x < 900 )) && n+=("$x"); done; proby=("${n[@]}")
+  if (( ${#proby[@]} >= 3 )); then (( cicho )) || echo "3 proby w 15 min, czekam"; cicho=1; return 1; fi
+  cicho=0; proby+=("$t"); echo "proba ${#proby[@]}: $1"; }
+[ "$(cat $P/name)" = modem ] || exit 1
+# sterownik WiFi MUSI zejsc przed podniesieniem modemu: z zaladowanym telefon zawisa na twardo
+zdejmij() { systemctl stop wpa_supplicant@wlan0; timeout 30 modprobe -r ath10k_snoc; ! grep -q "^ath10k_snoc " /proc/modules || { echo "ath10k_snoc nie zszedl, nic nie ruszam"; return 1; }; sleep 2; }
+zaloz() { for i in 1 2 3 4 5 6; do [ "$(cat $P/state)" = running ] && break; sleep 2; done; echo "modem: $(cat $P/state)"; sleep 8
+  timeout 20 modprobe ath10k_snoc; for i in $(seq 15); do [ -e /sys/class/net/wlan0 ] && break; sleep 2; done
+  [ -e /sys/class/net/wlan0 ] && { systemctl start --no-block wpa_supplicant@wlan0; echo "wlan0 wrocil"; } || echo "wlan0 nie wrocil"; }
+while sleep 5; do
+  s=$(cat $P/state)
+  if [ "$s" = crashed ]; then
+    brak=0; wolno "modem padl, podnosze" || continue
+    zdejmij || continue; echo recover > $P/recovery; zaloz; continue
+  fi
+  [ "$s" = running ] || { brak=0; continue; }
+  if [ -e /sys/class/net/wlan0 ]; then
+    brak=0
+    systemctl is-active -q wpa_supplicant@wlan0 || { echo "wlan0 jest, uruchamiam wpa_supplicant"; systemctl start --no-block wpa_supplicant@wlan0; sleep 5; }
+  elif (( ++brak >= 9 )); then
+    brak=0; wolno "modem dziala, ale brak wlan0, uruchamiam modem i WiFi od nowa" || continue
+    zdejmij || continue; echo stop > $P/state; sleep 2; echo start > $P/state; zaloz
+  fi
+done

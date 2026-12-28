@@ -1,0 +1,9 @@
+[Unit]
+Description=Siec i konsola po USB
+After=local-fs.target
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/usb-siec
+[Install]
+WantedBy=multi-user.target

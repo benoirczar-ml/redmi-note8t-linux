@@ -1,0 +1,7 @@
+[Unit]
+Description=Zapis roznicy zegara
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=6h
+[Install]
+WantedBy=timers.target

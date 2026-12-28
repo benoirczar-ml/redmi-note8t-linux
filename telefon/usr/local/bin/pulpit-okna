@@ -1,0 +1,40 @@
+#!/usr/bin/env python3
+"""pulpit-okna : cztery okna 2x2 na pulpicie :20 (htop, btop, konsola, dziennik), rowno na wolnym miejscu nad paskiem"""
+import os, subprocess, time
+from Xlib import X, Xatom, display
+os.environ.update(DISPLAY=':20', HOME='/root', LANG='C.UTF-8', COLORTERM='truecolor')
+POW = 'clear; echo; echo "  Ubuntu na Redmi Note 8T, obraz przez Miracast"; echo; uname -sr | sed "s/^/  /"; echo; exec bash'
+OKNA = [('htop', 10, ['htop']), ('btop', 10, ['btop', '--utf-force']),
+        ('konsola', 14, ['bash', '-c', POW]), ('dziennik', 11, ['journalctl', '-f', '-n', '40', '--no-hostname'])]
+ODST = 8
+d = display.Display(); r = d.screen().root; A = d.intern_atom
+
+
+def cecha(w, n):
+    p = w.get_full_property(A(n), X.AnyPropertyType); return list(p.value) if p else []
+
+
+def okna():
+    w = {}
+    for i in cecha(r, '_NET_CLIENT_LIST'):
+        o = d.create_resource_object('window', i)
+        try: w[o.get_wm_name()] = o
+        except Exception: pass
+    return w
+
+
+for t, *_ in OKNA:
+    if t in (s := okna()): s[t].destroy()
+d.sync(); time.sleep(.5)
+for t, fs, k in OKNA:
+    subprocess.Popen(['xterm', '-tn', 'xterm-256color', '-fa', 'DejaVuSansMono', '-fs', str(fs), '-bg', '#10161d', '-fg', '#d8e0e8', '-b', '3',
+                      '-xrm', '*allowTitleOps: false', '-T', t, '-e', *k], start_new_session=True, cwd='/root')
+for _ in range(60):
+    s = okna()
+    if all(t in s for t, *_ in OKNA): break
+    time.sleep(.25)
+time.sleep(.5); x0, y0, W, H = cecha(r, '_NET_WORKAREA')[:4]; w, h = (W - 3 * ODST) // 2, (H - 3 * ODST) // 2
+for i, (t, *_) in enumerate(OKNA):
+    l, p, g, b = cecha(s[t], '_NET_FRAME_EXTENTS') or (0, 0, 0, 0)
+    s[t].configure(x=x0 + ODST + i % 2 * (w + ODST), y=y0 + ODST + i // 2 * (h + ODST), width=w - l - p, height=h - g - b)
+d.sync()

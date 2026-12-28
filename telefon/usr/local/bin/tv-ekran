@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+"""tv-ekran [--nazwa "Xiaomi TV Box"] [--co pulpit|test|plik] [--sek N] : nadajnik Miracast (WFD) z telefonu na telewizor.
+Laczy sie przez WiFi Direct (telefon jest wlascicielem grupy), negocjuje RTSP i wysyla H.264 + AAC w MPEG-TS/RTP."""
+import argparse, os, random, re, shutil, signal, socket, struct, subprocess, sys, threading, time
+
+P2P = 'p2p-dev-wlan0'
+SIEC = '192.168.49.1'
+T0 = time.time()
+
+
+def log(*a): print(f'[{time.time() - T0:6.1f}]', *a, flush=True)
+
+
+def wpa(*a, i=P2P): return subprocess.run(['wpa_cli', '-i', i, *map(str, a)], capture_output=True, text=True).stdout.strip()
+
+
+def grupy(): return [x for x in os.listdir('/sys/class/net') if x.startswith('p2p-wlan0-')]
+
+
+def siec():
+    """adres i DHCP na interfejsie grupy daje systemd-networkd"""
+    p = '/run/systemd/network/15-p2p.network'; os.makedirs(os.path.dirname(p), exist_ok=True)
+    open(p, 'w').write(f'[Match]\nName=p2p-wlan0-*\n[Network]\nAddress={SIEC}/24\nDHCPServer=yes\nLinkLocalAddressing=no\nIPv6AcceptRA=no\n'
+                       '[Link]\nRequiredForOnline=no\n[DHCPServer]\nPoolOffset=10\nPoolSize=20\nEmitDNS=no\nEmitRouter=yes\n')
+    subprocess.run(['networkctl', 'reload'])
+
+
+def polacz(nazwa, freq):
+    for k, v in (('wifi_display', 1), ('device_name', 'Redmi-Linux'), ('config_methods', 'virtual_push_button'), ('p2p_go_ht40', 1)): wpa('set', k, v)
+    wpa('wfd_subelem_set', 0, '000600101c440032')          # zrodlo, sesja dostepna, port 7236, 50 Mb/s
+    for g in grupy(): wpa('p2p_group_remove', g)
+    wpa('p2p_flush'); wpa('p2p_find', 40); mac = None
+    for _ in range(40):
+        time.sleep(1)
+        for p in wpa('p2p_peers').split():
+            d = wpa('p2p_peer', p)
+            if re.search(r'^device_name=' + re.escape(nazwa) + '$', d, re.M) and 'wfd_subelems=0000' in d: mac = p
+        if mac: break
+    if not mac: sys.exit(f'nie widze odbiornika "{nazwa}"')
+    log('odbiornik', nazwa, mac, 'lacze...')
+    for proba in range(10):                                # zaraz po wykryciu bywa FAIL: kanal odbiornika jeszcze nieznany
+        r = wpa('p2p_connect', mac, 'pbc', 'go_intent=15', *([f'freq={freq}'] if freq else []))
+        if 'FAIL' not in r: break
+        wpa('p2p_find', 10); time.sleep(2)
+    else: sys.exit('telefon nie moze zaczac laczenia')
+    log('p2p_connect:', r)
+    for _ in range(60):
+        time.sleep(1)
+        for g in grupy():
+            s = wpa('status', i=g)
+            if 'wpa_state=COMPLETED' in s:
+                m = re.search(r'^mode=(.*)', s, re.M); f = re.search(r'^freq=(.*)', s, re.M)
+                log('grupa', g, m and m[1], 'MHz', f and f[1]); return g
+    sys.exit('odbiornik nie przyjal polaczenia')
+
+
+class Rtsp:
+    def __init__(s, c): s.c, s.buf, s.seq = c, b'', 0
+
+    def czytaj(s):
+        while b'\r\n\r\n' not in s.buf:
+            d = s.c.recv(4096)
+            if not d: raise ConnectionError('odbiornik zamknal polaczenie')
+            s.buf += d
+        g, s.buf = s.buf.split(b'\r\n\r\n', 1); L = g.decode().split('\r\n')
+        h = {k.strip().lower(): v.strip() for k, v in (x.split(':', 1) for x in L[1:] if ':' in x)}
+        n = int(h.get('content-length', 0))
+        while len(s.buf) < n: s.buf += s.c.recv(4096)
+        t, s.buf = s.buf[:n].decode(errors='replace'), s.buf[n:]; return L[0], h, t
+
+    def wyslij(s, pierwsza, nagl=(), tresc=''):
+        b = pierwsza + '\r\n' + ''.join(f'{k}: {v}\r\n' for k, v in nagl)
+        if tresc: b += f'Content-Type: text/parameters\r\nContent-Length: {len(tresc)}\r\n'
+        s.c.sendall((b + '\r\n' + tresc).encode())
+
+    def pros(s, metoda, uri, tresc='', nagl=()):
+        s.seq += 1; s.wyslij(f'{metoda} {uri} RTSP/1.0', [('CSeq', s.seq), *nagl], tresc)
+
+    def ok(s, h, *nagl): s.wyslij('RTSP/1.0 200 OK', [('CSeq', h.get('cseq', 0)), *nagl])
+
+
+class Nadawca(threading.Thread):
+    """MPEG-TS z ffmpeg pakowany w RTP (typ 33)"""
+    def __init__(s, cel, port_zr, wejscie, fps, w, h, kbit, dzwiek):
+        super().__init__(daemon=True)
+        s.u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.u.bind(('', port_zr)); s.u.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 20)
+        s.cel, s.n, s.koniec = cel, 0, False
+        s.dekod = None; s.pulpit = not isinstance(wejscie, str) and 'pipe:0' in wejscie
+        if isinstance(wejscie, str): return s.film(wejscie, fps, w, h, kbit)
+        pulpit = 'pipe:0' in wejscie; s.z = z = None; sprzet = pulpit and koder_sprzetowy()
+        x = ['/dev/shm/pulpit/Xvfb_screen0', str(w), str(h), str(fps)]
+        if sprzet: z = subprocess.Popen(['ekran-h264', *x, str(kbit)], stdout=subprocess.PIPE); s.z = z
+        elif pulpit: z = subprocess.Popen(['ekran-nv12', *x], stdout=subprocess.PIPE)      # obraz pulpitu jest juz w NV12, bez filtrow
+        log('koder:', 'sprzetowy Venus' if sprzet else 'procesor (x264)')
+        kod = ['-map', '0:v', *(['-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709', '-color_range', 'tv'] if pulpit else ['-vf', f'scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,format=yuv420p', '-r', str(fps)]), *(['-fps_mode', 'passthrough', '-force_key_frames', 'expr:gte(t,n_forced*2)'] if pulpit else []),
+               '-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'zerolatency', '-threads', '3' if pulpit else '8', '-profile:v', 'baseline', '-level', '3.1' if h <= 720 else '4.0',
+               '-g', str(fps), '-b:v', f'{kbit}k', '-maxrate', f'{kbit}k', '-bufsize', f'{kbit // 4}k', '-x264-params', 'repeat-headers=1:aud=1:sliced-threads=0', '-streamid', '0:4113']
+        if sprzet:
+            wejscie = ['-fflags', 'nobuffer', '-probesize', '200000', '-analyzeduration', '0', '-use_wallclock_as_timestamps', '1', '-f', 'h264', '-i', 'pipe:0', *wejscie[wejscie.index('pipe:0') + 1:]]
+            kod = ['-map', '0:v', '-c:v', 'copy', '-streamid', '0:4113']
+        if dzwiek and sprzet:                                       # gotowa cisza zamiast kodowania jej w kolko
+            c = '/var/cache/cisza.aac'
+            if not os.path.exists(c): subprocess.run(['ffmpeg', '-nostdin', '-loglevel', 'error', '-y', '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo', '-t', '600', '-c:a', 'aac', '-b:a', '128k', c])
+            wejscie = [*wejscie[:wejscie.index('pipe:0') + 1], '-stream_loop', '-1', '-i', c]; kod += ['-map', '1:a', '-c:a', 'copy', '-streamid', '1:4352']
+        elif dzwiek: kod += ['-map', '1:a', '-c:a', 'aac', '-ar', '48000', '-ac', '2', '-b:a', '128k', '-streamid', '1:4352']
+        k = ['ffmpeg', '-hide_banner', '-loglevel', 'warning', *([] if pulpit else ['-nostdin']), *wejscie, *kod, '-muxdelay', '0', '-muxpreload', '0', '-flush_packets', '1',
+             '-mpegts_pmt_start_pid', '256', '-mpegts_flags', '+resend_headers', '-pcr_period', '40', '-pat_period', '0.1', '-f', 'mpegts', 'pipe:1']
+        s.f = subprocess.Popen(k, stdin=z.stdout if z else None, stdout=subprocess.PIPE, bufsize=0)
+        if z: z.stdout.close()
+
+    def film(s, plik, fps, w, h, kbit):
+        """obraz: dekodowanie -> NV12 -> Venus; dzwiek prosto z pliku; czasy licza sie z numeru klatki, wiec nie uciekaja"""
+        ma = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'a:0', '-show_entries', 'stream=codec_name', '-of', 'csv=p=0', plik], capture_output=True, text=True).stdout.strip()
+        ro = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=codec_name,width,height,pix_fmt', '-of', 'csv=p=0', plik], capture_output=True, text=True).stdout.strip().split(','); kodek, ro = ro[0], ro[1:]
+        fi = f'fps={fps},' + ('' if ro[:2] == [str(w), str(h)] else f'scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=fast_bilinear,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,') + 'format=nv12'
+        dek = {'h264': ('video/x-h264', 'v4l2h264dec'), 'hevc': ('video/x-h265', 'v4l2h265dec'), 'vp8': ('video/x-vp8', 'v4l2vp8dec'), 'vp9': ('video/x-vp9', 'v4l2vp9dec')}.get(kodek)
+        if ro[:3] != [str(w), str(h), 'yuv420p'] or not shutil.which('gst-launch-1.0'): dek = None      # inny rozmiar albo 10 bitow: dekoduje i skaluje procesor
+        log('film', kodek, 'x'.join(ro[:2]), 'dekoder:', 'sprzetowy Venus' if dek else 'procesor', '| koder: sprzetowy Venus | dzwiek z pliku:', ma or 'brak'); F = ['ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin']
+        if dek:                                                     # dekoder oddaje klatki koderowi bez kopiowania
+            ust = f'controls,video_bitrate_mode=0,video_bitrate={kbit * 1000},video_peak_bitrate={kbit * 1500},video_gop_size={fps * 2},h264_entropy_mode=1,sequence_header_mode=1,generate_access_unit_delimiters=1'
+            s.z = subprocess.Popen(['gst-launch-1.0', '-q', 'filesrc', f'location={plik}', '!', 'parsebin', 'name=p', 'p.', '!', dek[0], '!', dek[1], 'capture-io-mode=dmabuf', '!', 'videorate', '!', f'video/x-raw,framerate={fps}/1', '!',
+                'v4l2h264enc', 'output-io-mode=dmabuf-import', f'extra-controls={ust}', '!', 'video/x-h264,profile=(string)high,level=(string)4', '!', 'fdsink', 'fd=1', 'sync=true'], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+        else:
+          s.dekod = subprocess.Popen([*F, '-re', '-i', plik, '-map', '0:v:0', '-vf', fi, '-f', 'rawvideo', 'pipe:1'], stdout=subprocess.PIPE)
+          s.z = subprocess.Popen(['ekran-h264', '-', str(w), str(h), str(fps), str(kbit)], stdin=s.dekod.stdout, stdout=subprocess.PIPE); s.dekod.stdout.close()
+        s.f = subprocess.Popen([*F[:4], '-framerate', str(fps), '-probesize', '500000', '-f', 'h264', '-i', 'pipe:0', *(['-i', plik] if ma else ['-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo']),
+            '-map', '0:v', '-c:v', 'copy', '-bsf:v', f'setts=pts=N/({fps}*TB):dts=N/({fps}*TB)', '-streamid', '0:4113', '-map', '1:a:0', '-af', 'aresample=async=1:first_pts=0', '-c:a', 'aac', '-ar', '48000', '-ac', '2', '-b:a', '192k', '-streamid', '1:4352', '-shortest',
+            '-muxdelay', '0', '-muxpreload', '0', '-flush_packets', '1', '-mpegts_pmt_start_pid', '256', '-mpegts_flags', '+resend_headers', '-pcr_period', '40', '-pat_period', '0.1', '-f', 'mpegts', 'pipe:1'], stdin=s.z.stdout, stdout=subprocess.PIPE, bufsize=0)
+        s.z.stdout.close()
+
+    def run(s):
+        zap = open(os.environ['TV_ZAPIS'], 'wb') if os.environ.get('TV_ZAPIS') else None
+        sq, ssrc, b, t0 = random.randrange(65536), random.randrange(1 << 32), b'', time.time()
+        while not s.koniec:
+            d = os.read(s.f.stdout.fileno(), 65536)
+            if not d: break
+            if s.z and not s.dekod and s.pulpit and s.z.poll() is not None: log('koder obrazu padl'); s.f.kill(); break      # inaczej szlaby sama cisza
+            if zap: zap.write(d)
+            b += d; k = len(b) // 1316 * 1316; ts = int((time.time() - t0) * 90000) & 0xffffffff
+            for i in range(0, k, 1316):
+                try: s.u.sendto(struct.pack('>BBHII', 0x80, 33, sq, ts, ssrc) + b[i:i + 1316], s.cel); s.n += 1
+                except OSError: pass
+                sq = (sq + 1) & 0xffff
+            b = b[k:]
+
+    def stop(s):
+        s.koniec = True
+        for p in (s.dekod, s.z, s.f):
+            if p: p.kill(); p.wait()
+
+
+def sesja(c, adr, o):
+    r = Rtsp(c); url = f'rtsp://{SIEC}/wfd1.0'; nad = None; ses = str(random.randrange(10 ** 7, 10 ** 8)); dz = False
+    r.pros('OPTIONS', '*', nagl=[('Require', 'org.wfa.wfd1.0')]); czeka = {1: 'M1'}; w, h, fps = 1280, 720, 30
+    c.settimeout(5); ostatni = time.time(); start = None
+    try:
+        while True:
+            if nad and not nad.is_alive() and not nad.koniec: log('koniec filmu'); time.sleep(2); r.pros('SET_PARAMETER', url, 'wfd_trigger_method: TEARDOWN\r\n'); time.sleep(1); return
+            if start and o.sek and time.time() - start > o.sek:
+                log('koniec czasu'); r.pros('SET_PARAMETER', url + '', 'wfd_trigger_method: TEARDOWN\r\n'); time.sleep(1); return
+            if start and time.time() - ostatni > 20: r.pros('GET_PARAMETER', url, nagl=[('Session', ses)]); czeka[r.seq] = 'M16'; ostatni = time.time()
+            try: l, hd, t = r.czytaj()
+            except socket.timeout:
+                if nad: log('nadaje, pakietow', nad.n)
+                continue
+            if l.startswith('RTSP/'):
+                kto = czeka.pop(int(hd.get('cseq', 0)), '?')
+                if kto != 'M16': log('odpowiedz', kto, l, t.replace('\r\n', ' | ')[:900])
+                if kto == 'M3':
+                    p = dict(x.split(': ', 1) for x in t.split('\r\n') if ': ' in x)
+                    v = p.get('wfd_video_formats', '').split(); cea = int(v[4], 16) if len(v) > 4 else 0x20
+                    prof, poz = (v[2], v[3]) if len(v) > 4 else ('01', '01')
+                    if cea & 0x80 and not (o.maly and cea & 0x20): w, h, bit = 1920, 1080, 0x80
+                    elif cea & 0x20: bit = 0x20
+                    else: w, h, fps, bit = 640, 480, 60, 1
+                    m = re.search(r'RTP/AVP/UDP;unicast (\d+)', p.get('wfd_client_rtp_ports', '')); r.port = int(m[1]) if m else 1028
+                    dz = 'AAC' in p.get('wfd_audio_codecs', '')
+                    q = f'wfd_video_formats: 00 00 {prof} {poz} {bit:08x} 00000000 00000000 00 0000 0000 00 none none\r\n'
+                    if dz: q += 'wfd_audio_codecs: AAC 00000001 00\r\n'
+                    q += f'wfd_presentation_URL: {url}/streamid=0 none\r\nwfd_client_rtp_ports: RTP/AVP/UDP;unicast {r.port} 0 mode=play\r\n'
+                    log('wybieram', w, h, fps, 'dzwiek AAC' if dz else 'bez dzwieku'); r.pros('SET_PARAMETER', url, q); czeka[r.seq] = 'M4'
+                elif kto == 'M4':
+                    if ' 200 ' not in l: return
+                    r.pros('SET_PARAMETER', url, 'wfd_trigger_method: SETUP\r\n'); czeka[r.seq] = 'M5'
+                continue
+            m = l.split()[0]; log('prosba', l, t.replace('\r\n', ' | ')[:200])
+            if m == 'OPTIONS':
+                r.ok(hd, ('Public', 'org.wfa.wfd1.0, SETUP, TEARDOWN, PLAY, PAUSE, GET_PARAMETER, SET_PARAMETER'))
+                r.pros('GET_PARAMETER', url, 'wfd_video_formats\r\nwfd_audio_codecs\r\nwfd_client_rtp_ports\r\nwfd_content_protection\r\n'); czeka[r.seq] = 'M3'
+            elif m == 'SETUP':
+                x = re.search(r'client_port=(\d+)', hd.get('transport', '')); r.port = int(x[1]) if x else r.port
+                r.ok(hd, ('Session', ses + ';timeout=60'), ('Transport', f'RTP/AVP/UDP;unicast;client_port={r.port};server_port=19000'))
+            elif m == 'PLAY':
+                r.ok(hd, ('Session', ses), ('Range', 'npt=now-'))
+                if not nad:
+                    nad = Nadawca((adr, r.port), 19000, wejscie(o, w, h, fps), fps, w, h, o.kbit, dz); nad.start(); start = time.time(); log('OBRAZ IDZIE na', adr, r.port)
+            elif m == 'TEARDOWN': r.ok(hd); return
+            else:
+                r.ok(hd)
+                if 'wfd_idr_request' in t and nad and nad.z: nad.z.send_signal(signal.SIGUSR1)      # telewizor zgubil obraz
+    finally:
+        if nad: nad.stop(); log('wyslano pakietow', nad.n)
+
+
+def koder_sprzetowy():
+    return any('venus-encoder' in open(f'/sys/class/video4linux/{x}/name').read() for x in os.listdir('/sys/class/video4linux')) if os.path.isdir('/sys/class/video4linux') else False
+
+
+def wejscie(o, w, h, fps):
+    cisza = ['-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo']
+    if o.co == 'pulpit':
+        return ['-f', 'rawvideo', '-pix_fmt', 'nv12', '-s', f'{w}x{h}', '-framerate', str(fps), '-use_wallclock_as_timestamps', '1', '-i', 'pipe:0', *cisza]
+    if o.co == 'test': return ['-re', '-f', 'lavfi', '-i', f'testsrc2=size={w}x{h}:rate={fps}', *cisza]
+    if os.path.exists(o.co) and koder_sprzetowy(): return o.co
+    if os.path.exists(o.co): return ['-re', '-stream_loop', '-1', '-i', o.co, *cisza]
+    return [*o.co.split(), *cisza]
+
+
+def main():
+    a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    a.add_argument('--nazwa', default='Xiaomi TV Box'); a.add_argument('--co', default='pulpit'); a.add_argument('--sek', type=int, default=0)
+    a.add_argument('--kbit', type=int, default=8000); a.add_argument('--maly', action='store_true', help='720p, jesli odbiornik umie'); a.add_argument('--freq', type=int, default=0)
+    o = a.parse_args(); signal.signal(signal.SIGTERM, lambda *_: sys.exit('przerwane'))
+    s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('', 7236)); s.listen(2); s.settimeout(60)
+    if o.co == 'pulpit': subprocess.run(['systemctl', 'start', 'willow-pulpit'], check=True)
+    siec(); g = None
+    try:
+        f = o.freq or int((re.search(r'^freq=(\d+)', wpa('status', i='wlan0'), re.M) or [0, 0])[1]); g = polacz(o.nazwa, f)
+        try: c, adr = s.accept()
+        except socket.timeout: log(subprocess.run(['ip', 'neigh', 'show', 'dev', g], capture_output=True, text=True).stdout); sys.exit('brak polaczenia RTSP z odbiornika')
+        log('RTSP z', adr[0])
+        if not adr[0].startswith(SIEC.rsplit('.', 1)[0]): sys.exit('polaczenie spoza grupy, odrzucam')
+        sesja(c, adr[0], o)
+    except ConnectionError as e: log(e)
+    finally:
+        wpa('p2p_stop_find')
+        for x in grupy(): wpa('p2p_group_remove', x)
+        log('rozlaczone')
+
+
+main()

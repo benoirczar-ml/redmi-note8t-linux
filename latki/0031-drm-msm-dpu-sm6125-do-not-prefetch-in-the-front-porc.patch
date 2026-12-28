@@ -1,0 +1,36 @@
+From e56f82874e99b5ea3e97180408b61e6ab9190a27 Mon Sep 17 00:00:00 2001
+From: benoirczar-ml <266089682+benoirczar-ml@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 18:21:51 +0100
+Subject: [PATCH 31/31] drm/msm/dpu: sm6125: do not prefetch in the front porch
+ on DSI
+
+With 10 lines of front porch the DSI FIFO overflowed on the first frame and
+all lanes stopped (LANE_STATUS 0x1f1f, FIFO_STATUS 0x55551019). Without the
+prefetch the link stays in high speed, 60 fps, no underruns.
+
+Root cause found by the xiaomi-ginkgo-mainline project on the Redmi Note 8.
+---
+ drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_5_4_sm6125.h | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_5_4_sm6125.h b/drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_5_4_sm6125.h
+index 64be51e30..3cc7832e3 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_5_4_sm6125.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_5_4_sm6125.h
+@@ -156,7 +156,12 @@ static const struct dpu_intf_cfg sm6125_intf[] = {
+ 		.base = 0x6a800, .len = 0x2c0,
+ 		.type = INTF_DSI,
+ 		.controller_id = 0,
+-		.prog_fetch_lines_worst_case = 24,
++		/*
++		 * Fetching ahead inside the front porch breaks panels with a
++		 * short one: the DSI host takes no pixels there, its FIFO
++		 * overflows on the first frame and the lanes stop for good.
++		 */
++		.prog_fetch_lines_worst_case = 0,
+ 		.intr_underrun = DPU_IRQ_IDX(MDP_SSPP_TOP0_INTR, 26),
+ 		.intr_vsync = DPU_IRQ_IDX(MDP_SSPP_TOP0_INTR, 27),
+ 		.intr_tear_rd_ptr = DPU_IRQ_IDX(MDP_INTF1_TEAR_INTR, 2),
+-- 
+2.43.0
+

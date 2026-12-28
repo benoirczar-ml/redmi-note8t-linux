@@ -1,0 +1,13 @@
+#!/bin/bash
+# gladzik wlacz [pion|lewo|prawo] | wylacz | predkosc 0.5-3 | stan : ekran telefonu jako gladzik do pulpitu na telewizorze
+# pion = telefon pionowo; lewo/prawo = telefon na boku, gora telefonu w lewo/w prawo
+P=/etc/willow-gladzik; stan=nie obrot=pion predkosc=1.0; [ -f $P ] && . $P
+case "$1" in
+ wlacz) stan=tak; obrot=${2:-$obrot}; case $obrot in pion|lewo|prawo) ;; *) echo "pion, lewo albo prawo"; exit 1;; esac;;
+ wylacz) stan=nie;;
+ predkosc) [[ "$2" =~ ^[0-3](\.[0-9]+)?$ ]] || { echo "podaj liczbe 0.5-3"; exit 1; }; predkosc=$2;;
+ stan|"") cat $P 2>/dev/null || echo stan=nie; exit;;
+ *) sed -n 2,3p "$0"; exit 1;;
+esac
+printf 'stan=%s\nobrot=%s\npredkosc=%s\n' $stan $obrot $predkosc > $P; cat $P
+systemctl try-restart willow-wejscie

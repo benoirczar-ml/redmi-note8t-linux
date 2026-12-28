@@ -1,0 +1,2 @@
+# pamiec telefonu: zapis tylko do partycji systemu (userdata); radio i bootloader tylko odczyt
+SUBSYSTEM=="block", ENV{DEVTYPE}=="partition", KERNEL=="mmcblk*", ATTRS{type}=="MMC", ENV{PARTNAME}!="userdata", RUN+="/sbin/blockdev --setro /dev/%k"
