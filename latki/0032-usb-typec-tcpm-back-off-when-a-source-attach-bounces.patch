@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: benoirczar-ml <266089682+benoirczar-ml@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 22:45:31 +0100
+Subject: [PATCH 32/33] usb: typec: tcpm: back off when a source attach bounces
+
+An A-to-C cable with nothing on the A end makes a dual role port switch
+between source and unattached twice a second: the discharged VBUS wire
+looks like Rd until the port itself powers it. Seen on PMI632.
+---
+ drivers/usb/typec/tcpm/tcpm.c | 39 +++++++++++++++++++++++++++++++++--
+ 1 file changed, 37 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/usb/typec/tcpm/tcpm.c b/drivers/usb/typec/tcpm/tcpm.c
+index bf7fd632d..d8f40208b 100644
+--- a/drivers/usb/typec/tcpm/tcpm.c
++++ b/drivers/usb/typec/tcpm/tcpm.c
+@@ -645,6 +645,11 @@ struct tcpm_port {
+ 	/* port belongs to a self powered device */
+ 	bool self_powered;
+ 
++	/* source attach that ends right after VBUS came up, see tcpm_start_toggling() */
++	ktime_t src_attach_time;
++	unsigned int src_bounces;
++	bool src_hold_off;
++
+ 	/* Sink FRS */
+ 	enum frs_typec_current new_source_frs_current;
+ 
+@@ -4988,15 +4993,42 @@ static int tcpm_set_charge(struct tcpm_port *port, bool charge)
+ 	return 0;
+ }
+ 
++/*
++ * An A-to-C cable with nothing on the A end has its Rp tied to a discharged
++ * VBUS wire, which looks like Rd. The port attaches as a source, VBUS comes up,
++ * Rd is gone, the port detaches, and so on twice a second for as long as the
++ * cable stays in. After a few of those look for a source only, and try the
++ * source role again every few seconds.
++ */
++#define SRC_BOUNCE_MS		100
++#define SRC_BOUNCE_LIMIT	3
++#define SRC_HOLD_OFF_MS		5000
++
+ static bool tcpm_start_toggling(struct tcpm_port *port, enum typec_cc_status cc)
+ {
++	enum typec_port_type type = port->port_type;
+ 	int ret;
+ 
+ 	if (!port->tcpc->start_toggling)
+ 		return false;
+ 
+-	tcpm_log_force(port, "Start toggling");
+-	ret = port->tcpc->start_toggling(port->tcpc, port->port_type, cc);
++	port->src_hold_off = false;
++	if (port->src_attach_time) {
++		if (ktime_ms_delta(ktime_get(), port->src_attach_time) < SRC_BOUNCE_MS)
++			port->src_bounces++;
++		else
++			port->src_bounces = 0;
++		port->src_attach_time = 0;
++		port->src_hold_off = type == TYPEC_PORT_DRP &&
++				     port->src_bounces >= SRC_BOUNCE_LIMIT;
++	}
++	if (port->src_hold_off) {
++		type = TYPEC_PORT_SNK;
++		cc = TYPEC_CC_RD;
++	}
++
++	tcpm_log_force(port, "Start toggling%s", port->src_hold_off ? ", sink only" : "");
++	ret = port->tcpc->start_toggling(port->tcpc, type, cc);
+ 	return ret == 0;
+ }
+ 
+@@ -5431,6 +5463,8 @@ static void run_state_machine(struct tcpm_port *port)
+ 	port->enter_state = port->state;
+ 	switch (port->state) {
+ 	case TOGGLING:
++		if (port->src_hold_off)
++			tcpm_set_state(port, SNK_UNATTACHED, SRC_HOLD_OFF_MS);
+ 		break;
+ 	case CHECK_CONTAMINANT:
+ 		port->tcpc->check_contaminant(port->tcpc);
+@@ -5521,6 +5555,7 @@ static void run_state_machine(struct tcpm_port *port)
+ 		break;
+ 
+ 	case SRC_ATTACHED:
++		port->src_attach_time = ktime_get();
+ 		ret = tcpm_src_attach(port);
+ 		tcpm_set_state(port, SRC_UNATTACHED,
+ 			       ret < 0 ? 0 : PD_T_PS_SOURCE_ON);
+-- 
+2.43.0
+

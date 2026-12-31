@@ -580,7 +580,7 @@
 		voltage-min-design-microvolt = <3500000>;
 		constant-charge-voltage-max-microvolt = <4400000>;
 		constant-charge-current-max-microamp = <2000000>;
-		factory-internal-resistance-micro-ohms = <300000>;
+		factory-internal-resistance-micro-ohms = <170000>;
 		ocv-capacity-celsius = <0 10 25 40 50>;
 		ocv-capacity-table-0 = <4370600 100>,
 			<4346800 98>,
@@ -1310,6 +1310,7 @@
 		compatible = "regulator-fixed"; regulator-name = "cam_mipi_szeroki";
 		regulator-min-microvolt = <1800000>; regulator-max-microvolt = <1800000>;
 		gpio = <&tlmm 123 GPIO_ACTIVE_HIGH>; enable-active-high; startup-delay-us = <1000>;
+		vin-supply = <&cam_dvdd>;
 	};
 	cam_dvdd: regulator-cam-dvdd {
 		compatible = "regulator-fixed"; regulator-name = "cam_dvdd";
@@ -1319,12 +1320,13 @@
 };
 
 &cci_i2c1 {
-	/* szeroki S5K4H7 8 MP */
+	/* szeroki 8 MP: S5K4H7 albo OV8856, ten sam adres; zostaje sterownik, ktory rozpozna matryce */
 	camera@10 {
-		compatible = "samsung,s5k4h7";
+		compatible = "samsung,s5k4h7", "ovti,ov8856";
 		firmware-name = "qcom/sm6125/xiaomi/willow/s5k4h7-regs.bin";
 		reg = <0x10>;
 		clocks = <&gcc GCC_CAMSS_MCLK1_CLK>;
+		clock-names = "xvclk";
 		assigned-clocks = <&gcc GCC_CAMSS_MCLK1_CLK>;
 		assigned-clock-rates = <24000000>;
 		reset-gpios = <&tlmm 45 GPIO_ACTIVE_LOW>;
@@ -1332,10 +1334,14 @@
 		vddd-supply = <&cam_dvdd>;
 		vddio-supply = <&vreg_l12a>;
 		vmux-supply = <&cam_mipi_szeroki>;
+		/* te same zasilania pod nazwami OV8856 */
+		dovdd-supply = <&vreg_l12a>;
+		avdd-supply = <&cam_avdd>;
+		dvdd-supply = <&cam_mipi_szeroki>;
 		rotation = <90>;
 
 		port {
-			szeroki_ep: endpoint { data-lanes = <1 2 3 4>; link-frequencies = /bits/ 64 <350000000>; remote-endpoint = <&csiphy2_szeroki_ep>; };
+			szeroki_ep: endpoint { data-lanes = <1 2 3 4>; link-frequencies = /bits/ 64 <350000000 360000000 180000000>; remote-endpoint = <&csiphy2_szeroki_ep>; };
 		};
 	};
 
@@ -1361,8 +1367,11 @@
 
 	/* makro OV02A10 2 MP, ostrosc DW9714 */
 	camera@3d {
-		compatible = "ovti,ov02a10";
-		reg = <0x3d>;
+		/* OV02A10 albo GC2375H, kazda pod swoim adresem */
+		compatible = "ovti,ov02a10", "galaxycore,gc2375h";
+		firmware-name = "qcom/sm6125/xiaomi/willow/gc2375h-regs.bin";
+		reg = <0x3d>, <0x17>;
+		reg-names = "ov02a10", "gc2375h";
 		clocks = <&gcc GCC_CAMSS_MCLK3_CLK>;
 		clock-names = "eclk";
 		clock-frequency = <24000000>;
@@ -1850,7 +1859,7 @@
 		compatible = "kinetic,ktd3136";
 		reg = <0x36>;
 		enable-gpios = <&pmi632_gpios 6 GPIO_ACTIVE_HIGH>;
-		default-brightness = <600>;
+		default-brightness = <1600>;
 	};
 };
 #endif

@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: benoirczar-ml <266089682+benoirczar-ml@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 23:05:05 +0100
+Subject: [PATCH 34/35] media: i2c: ov02a10: check the sensor id at probe
+
+Phones get this module or another one in the same place. Fail the probe
+when the chip is not an OV02A10, so that the driver of the other sensor
+named in the node gets its turn.
+---
+ drivers/media/i2c/ov02a10.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/drivers/media/i2c/ov02a10.c b/drivers/media/i2c/ov02a10.c
+index 8758d9ba2..2a1dcd59b 100644
+--- a/drivers/media/i2c/ov02a10.c
++++ b/drivers/media/i2c/ov02a10.c
+@@ -933,6 +933,15 @@ static int ov02a10_probe(struct i2c_client *client)
+ 		goto err_free_handler;
+ 	}
+ 
++	/* Another sensor may be fitted here: check, and leave the node to its driver */
++	ret = ov02a10_power_on(dev);
++	if (ret < 0) {
++		dev_info(dev, "no OV02A10 here: %d\n", ret);
++		ret = -ENODEV;
++		goto err_clean_entity;
++	}
++	ov02a10_power_off(dev);
++
+ 	pm_runtime_enable(dev);
+ 	if (!pm_runtime_enabled(dev)) {
+ 		ret = ov02a10_power_on(dev);
+-- 
+2.43.0
+

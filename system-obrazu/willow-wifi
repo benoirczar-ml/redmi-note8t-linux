@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+"""willow-wifi         : lists the networks around, asks for the password and connects
+willow-wifi --setup : first-login assistant: WiFi, time zone, charge limit, SSH key"""
+import getpass, hashlib, os, re, subprocess, sys, time
+
+CONF = '/etc/wpa_supplicant/wpa_supplicant-wlan0.conf'
+DONE = '/var/lib/willow/setup-done'
+
+
+def run(*a, t=30):
+    try: return subprocess.run(a, capture_output=True, text=True, errors='surrogateescape', timeout=t)
+    except subprocess.TimeoutExpired: return subprocess.CompletedProcess(a, 1, '', 'timeout')
+
+
+def ask(q, default=''):
+    a = input(f'{q} [{default}]: ' if default else f'{q}: ').strip()
+    return a or default
+
+
+def raw(s):
+    """iw prints unusual bytes of a network name as \\xNN"""
+    return re.sub(rb'\\x([0-9a-fA-F]{2})', lambda m: bytes([int(m[1], 16)]), s.encode('utf8', 'surrogateescape'))
+
+
+def scan():
+    """[(name bytes, signal, kind)], strongest first, and the country code the access points announce"""
+    for _ in range(8):
+        r = run('iw', 'dev', 'wlan0', 'scan')
+        if r.returncode == 0 and 'BSS ' in r.stdout: break
+        time.sleep(2)
+    nets, land = {}, {}
+    for b in re.split(r'(?m)^BSS ', r.stdout)[1:]:
+        n = re.search(r'(?m)^\tSSID: (.*)$', b); s = re.search(r'signal: (-?[\d.]+)', b)
+        if not n or not n[1].strip() or raw(n[1]).strip(b'\0') == b'': continue
+        auth = ' '.join(re.findall(r'Authentication suites: (.*)', b))
+        kind = 'open' if 'RSN:' not in b and 'WPA:' not in b and 'Privacy' not in b else 'psk' if 'PSK' in auth else \
+            'WPA3 only' if 'SAE' in auth else 'company login' if '802.1X' in auth else 'old WEP or other'
+        k, sig = raw(n[1]), float(s[1]) if s else -100
+        if k not in nets or nets[k][0] < sig: nets[k] = (sig, kind)
+        c = re.search(r'Country: ([A-Z]{2})', b)
+        if c: land[c[1]] = land.get(c[1], 0) + 1
+    return sorted(((k, *v) for k, v in nets.items()), key=lambda x: -x[1]), max(land, key=land.get) if land else ''
+
+
+def address():
+    m = re.search(r'inet ([\d.]+)', run('ip', '-4', 'addr', 'show', 'wlan0').stdout); return m[1] if m else ''
+
+
+def wifi():
+    """returns (address, country)"""
+    print('Looking for networks', end='', flush=True)
+    for _ in range(45):
+        if os.path.exists('/sys/class/net/wlan0'): break
+        print('.', end='', flush=True); time.sleep(1)
+    else: print('\nWiFi has not started. See: journalctl -b -u willow-radio, /var/lib/willow/first-boot.log'); return '', ''
+    run('ip', 'link', 'set', 'wlan0', 'up'); nets, land = scan(); print()
+    while True:
+        for i, (n, s, k) in enumerate(nets, 1):
+            print(f'{i:3}  {"#" * max(1, min(5, int((s + 95) / 9))):5}  {n.decode("utf8", "replace")}' + ('' if k == 'psk' else f'   ({k})'))
+        a = ask('Number of the network, r = look again, h = hidden network, Enter = skip')
+        if not a: return '', land
+        if a == 'r': nets, land = scan(); continue
+        if a == 'h': name, kind = ask('Network name').encode(), 'psk'
+        elif a.isdigit() and 1 <= int(a) <= len(nets): name, _, kind = nets[int(a) - 1]
+        else: continue
+        if not name: continue
+        if kind not in ('psk', 'open'): print('This kind of network is not supported here.'); continue
+        pw = getpass.getpass('Password (not shown while typing): ') if kind == 'psk' else ''
+        if kind == 'psk' and not 8 <= len(pw.encode()) <= 63: print('A WiFi password has 8 to 63 characters.'); continue
+        cc = land or ask('Your country, two letters').upper()
+        if not re.fullmatch('[A-Z]{2}', cc): print('Two letters, please, e.g. DE'); continue
+        key = f'psk={hashlib.pbkdf2_hmac("sha1", pw.encode(), name, 4096, 32).hex()}\n\tkey_mgmt=WPA-PSK WPA-PSK-SHA256\n\tieee80211w=1' if pw else 'key_mgmt=NONE'
+        old = open(CONF).read() if os.path.exists(CONF) else ''
+        os.umask(0o077)
+        def save(t):
+            with open(CONF + '.new', 'w') as f: f.write(t)
+            os.replace(CONF + '.new', CONF); run('ip', '-4', 'addr', 'flush', 'dev', 'wlan0'); run('systemctl', 'restart', 'wpa_supplicant@wlan0')
+        save(f'ctrl_interface=DIR=/run/wpa_supplicant\nupdate_config=0\ncountry={cc}\n\nnetwork={{\n\tssid={name.hex()}\n\tscan_ssid={int(a == "h")}\n\t{key}\n}}\n')
+        print('Connecting', end='', flush=True); bad = False
+        for _ in range(35):
+            time.sleep(1); print('.', end='', flush=True); ip = address()
+            if ip: print(f'\nConnected, the address of the phone is {ip}'); return ip, cc
+            if 'reason=WRONG_KEY' in run('journalctl', '-u', 'wpa_supplicant@wlan0', '--since', '-20s', '--no-pager').stdout: bad = True; break
+        print('\nWrong password, try again.' if bad else '\nNo connection. Check the password and the signal, then try again.')
+        if old: save(old)
+
+
+def zones(cc):
+    try: w = [l.rstrip('\n').split('\t') for l in open('/usr/share/zoneinfo/zone1970.tab') if not l.startswith('#')]
+    except OSError: return []
+    w = [(x[0].split(','), x[2]) for x in w]; return [n for _, n in sorted(((c.index(cc), n) for c, n in w if cc in c), key=lambda x: x[0])] if cc else []
+
+
+def setup():
+    print('\nWelcome. A few questions, Enter accepts the suggestion, Ctrl+C leaves (later: willow-setup).\n\n1. WiFi')
+    ip, cc = wifi()
+    print('\n2. Time zone')
+    z = zones(cc); now = os.path.realpath('/etc/localtime').split('zoneinfo/')[-1]
+    while True:
+        t = ask('Time zone', z[0] if z else now if '/' in now else 'UTC')
+        if os.path.isfile('/usr/share/zoneinfo/' + t) and '..' not in t: run('timedatectl', 'set-timezone', t); break
+        print('Unknown. Examples: Europe/Berlin, America/New_York. All of them: timedatectl list-timezones')
+    print('\n3. Battery\nA phone that stays plugged in lasts longer when it does not charge to the full.')
+    if ask('Stop charging at 80%? y/n', 'y').lower().startswith('y'):
+        r = run('/usr/local/bin/ladowanie', '80'); print('Set.' if r.returncode == 0 else 'Did not work: ' + (r.stdout + r.stderr).strip())
+    print('\n4. Logging in over WiFi\nOver WiFi only SSH keys are accepted, passwords work over the USB cable. On your computer run:\n\n    ssh-copy-id root@192.168.7.2')
+    print(f'\nThen you can unplug the cable and use:\n\n    ssh root@{ip}\n' if ip else '\nConnect to WiFi later with: willow-wifi\n')
+    os.makedirs(os.path.dirname(DONE), exist_ok=True); open(DONE, 'w').close()
+
+
+if os.geteuid(): sys.exit('run as root')
+try: setup() if '--setup' in sys.argv or sys.argv[0].endswith('willow-setup') else wifi()
+except (KeyboardInterrupt, EOFError): print('\nLeft. You can come back with: willow-setup')

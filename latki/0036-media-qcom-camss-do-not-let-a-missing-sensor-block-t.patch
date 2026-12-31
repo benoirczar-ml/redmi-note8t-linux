@@ -1,0 +1,145 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: benoirczar-ml <266089682+benoirczar-ml@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 23:11:57 +0100
+Subject: [PATCH] media: qcom: camss: do not let a missing sensor block the
+ others
+
+Links and device nodes were made only after every sensor in the device
+tree had been bound, so one unknown sensor left the phone without any
+camera. Link the bound ones when nothing new came for two seconds.
+---
+ drivers/media/platform/qcom/camss/camss.c | 40 ++++++++++++++++++++---
+ drivers/media/platform/qcom/camss/camss.h |  3 ++
+ 2 files changed, 39 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/camss/camss.c b/drivers/media/platform/qcom/camss/camss.c
+index fe99c3e94..488a43aed 100644
+--- a/drivers/media/platform/qcom/camss/camss.c
++++ b/drivers/media/platform/qcom/camss/camss.c
+@@ -4787,6 +4787,8 @@ static int camss_parse_ports(struct camss *camss)
+ 		ret = camss_parse_endpoint_node(dev, ep, csd, lane_base);
+ 		if (ret < 0)
+ 			return ret;
++
++		camss->csiphy[csd->interface.csiphy_id].num_sensors++;
+ 	}
+ 
+ 	return 0;
+@@ -5192,6 +5194,9 @@ static void camss_unregister_entities(struct camss *camss)
+ 		msm_vfe_unregister_entities(&camss->vfe[i]);
+ }
+ 
++/* Time to wait for further sensors before the bound ones are made available */
++#define CAMSS_LINK_DELAY	(2 * HZ)
++
+ static int camss_subdev_notifier_bound(struct v4l2_async_notifier *async,
+ 				       struct v4l2_subdev *subdev,
+ 				       struct v4l2_async_connection *asd)
+@@ -5204,18 +5209,25 @@ static int camss_subdev_notifier_bound(struct v4l2_async_notifier *async,
+ 
+ 	csiphy->cfg.csi2 = &csd->interface.csi2;
+ 	csiphy->cfg.combo_mode = csd->interface.csi2.combo_mode;
+-	csiphy->num_sensors++;
+ 	subdev->host_priv = csd;
+ 
++	/*
++	 * Phones are built with different sensors in the same place and one
++	 * without a driver never shows up. Do not let it block the others:
++	 * link what is there when nothing new came for a while.
++	 */
++	mod_delayed_work(system_percpu_wq, &camss->link_work, CAMSS_LINK_DELAY);
++
+ 	return 0;
+ }
+ 
+-static int camss_subdev_notifier_complete(struct v4l2_async_notifier *async)
++static int camss_link_sensors(struct camss *camss)
+ {
+-	struct camss *camss = container_of(async, struct camss, notifier);
+ 	struct v4l2_device *v4l2_dev = &camss->v4l2_dev;
+ 	struct v4l2_subdev *sd;
+ 
++	guard(mutex)(&camss->link_lock);
++
+ 	list_for_each_entry(sd, &v4l2_dev->subdevs, list) {
+ 		struct camss_async_subdev *csd = sd->host_priv;
+ 		struct media_entity *input, *sensor;
+@@ -5224,7 +5236,7 @@ static int camss_subdev_notifier_complete(struct v4l2_async_notifier *async)
+ 		u32 flags;
+ 		int ret;
+ 
+-		if (!csd)
++		if (!csd || csd->linked)
+ 			continue;
+ 
+ 		csiphy = &camss->csiphy[csd->interface.csiphy_id];
+@@ -5255,11 +5267,28 @@ static int camss_subdev_notifier_complete(struct v4l2_async_notifier *async)
+ 			camss_link_err(camss, sensor->name, input->name, ret);
+ 			return ret;
+ 		}
++		csd->linked = true;
+ 	}
+ 
+ 	return v4l2_device_register_subdev_nodes(&camss->v4l2_dev);
+ }
+ 
++static void camss_link_work(struct work_struct *work)
++{
++	struct camss *camss = container_of(work, struct camss, link_work.work);
++	struct v4l2_async_connection *asd;
++
++	list_for_each_entry(asd, &camss->notifier.waiting_list, asc_entry)
++		dev_warn(camss->dev, "sensor %pfw is missing\n", asd->match.fwnode);
++
++	camss_link_sensors(camss);
++}
++
++static int camss_subdev_notifier_complete(struct v4l2_async_notifier *async)
++{
++	return camss_link_sensors(container_of(async, struct camss, notifier));
++}
++
+ static const struct v4l2_async_notifier_operations camss_subdev_notifier_ops = {
+ 	.bound = camss_subdev_notifier_bound,
+ 	.complete = camss_subdev_notifier_complete,
+@@ -5533,6 +5562,8 @@ static int camss_probe(struct platform_device *pdev)
+ 		goto err_register_subdevs;
+ 	}
+ 
++	mutex_init(&camss->link_lock);
++	INIT_DELAYED_WORK(&camss->link_work, camss_link_work);
+ 	camss->notifier.ops = &camss_subdev_notifier_ops;
+ 	ret = v4l2_async_nf_register(&camss->notifier);
+ 	if (ret) {
+@@ -5579,6 +5610,7 @@ static void camss_remove(struct platform_device *pdev)
+ 	struct camss *camss = platform_get_drvdata(pdev);
+ 
+ 	v4l2_async_nf_unregister(&camss->notifier);
++	cancel_delayed_work_sync(&camss->link_work);
+ 	v4l2_async_nf_cleanup(&camss->notifier);
+ 	camss_unregister_entities(camss);
+ 
+diff --git a/drivers/media/platform/qcom/camss/camss.h b/drivers/media/platform/qcom/camss/camss.h
+index 7dc2fd9f0..9517eb1b9 100644
+--- a/drivers/media/platform/qcom/camss/camss.h
++++ b/drivers/media/platform/qcom/camss/camss.h
+@@ -125,6 +125,8 @@ struct camss_resources {
+ struct camss {
+ 	struct v4l2_device v4l2_dev;
+ 	struct v4l2_async_notifier notifier;
++	struct delayed_work link_work;
++	struct mutex link_lock;		/* serializes linking of the sensors */
+ 	struct media_device media_dev;
+ 	struct device *dev;
+ 	struct csiphy_device *csiphy;
+@@ -151,6 +153,7 @@ struct camss_camera_interface {
+ struct camss_async_subdev {
+ 	struct v4l2_async_connection asd; /* must be first */
+ 	struct camss_camera_interface interface;
++	bool linked;
+ };
+ 
+ struct camss_clock {
+-- 
+2.43.0
+

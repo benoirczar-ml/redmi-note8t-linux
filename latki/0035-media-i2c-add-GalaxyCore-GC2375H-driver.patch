@@ -1,0 +1,506 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: benoirczar-ml <266089682+benoirczar-ml@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 23:05:05 +0100
+Subject: [PATCH 35/35] media: i2c: add GalaxyCore GC2375H driver
+
+The macro camera of some Redmi Note 8T phones. 1600x1200 at 29.5 fps over
+one lane. Register settings come from a file, as for the S5K4H7.
+---
+ drivers/media/i2c/Kconfig   |   9 +
+ drivers/media/i2c/Makefile  |   1 +
+ drivers/media/i2c/gc2375h.c | 451 ++++++++++++++++++++++++++++++++++++
+ 3 files changed, 461 insertions(+)
+ create mode 100644 drivers/media/i2c/gc2375h.c
+
+diff --git a/drivers/media/i2c/Kconfig b/drivers/media/i2c/Kconfig
+index a862f4463..09253441e 100644
+--- a/drivers/media/i2c/Kconfig
++++ b/drivers/media/i2c/Kconfig
+@@ -867,6 +867,15 @@ config VIDEO_S5K6A3
+ 	  This is a V4L2 sensor driver for Samsung S5K6A3 raw
+ 	  camera sensor.
+ 
++config VIDEO_GC2375H
++	tristate "GalaxyCore GC2375H sensor support"
++	select FW_LOADER
++	select V4L2_CCI_I2C
++	help
++	  This is a V4L2 sensor driver for the 2 MP GalaxyCore GC2375H camera.
++	  Its register settings are not part of the driver and have to be
++	  extracted from the vendor software of the phone.
++
+ config VIDEO_S5K4H7
+ 	tristate "Samsung S5K4H7 sensor support"
+ 	select FW_LOADER
+diff --git a/drivers/media/i2c/Makefile b/drivers/media/i2c/Makefile
+index 9ae9b2691..ad2870b1f 100644
+--- a/drivers/media/i2c/Makefile
++++ b/drivers/media/i2c/Makefile
+@@ -42,6 +42,7 @@ obj-$(CONFIG_VIDEO_GC0310) += gc0310.o
+ obj-$(CONFIG_VIDEO_GC05A2) += gc05a2.o
+ obj-$(CONFIG_VIDEO_GC08A3) += gc08a3.o
+ obj-$(CONFIG_VIDEO_GC2145) += gc2145.o
++obj-$(CONFIG_VIDEO_GC2375H) += gc2375h.o
+ obj-$(CONFIG_VIDEO_HI556) += hi556.o
+ obj-$(CONFIG_VIDEO_HI846) += hi846.o
+ obj-$(CONFIG_VIDEO_HI847) += hi847.o
+diff --git a/drivers/media/i2c/gc2375h.c b/drivers/media/i2c/gc2375h.c
+new file mode 100644
+index 000000000..c4d2613dc
+--- /dev/null
++++ b/drivers/media/i2c/gc2375h.c
+@@ -0,0 +1,451 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * GalaxyCore GC2375H 2 MP sensor, register settings loaded from a file
++ *
++ * On the Redmi Note 8/8T it takes the place of an OV02A10, at another I2C
++ * address. The device tree node lists both addresses, this one with
++ * reg-names = "gc2375h".
++ */
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/module.h>
++#include <linux/pm_runtime.h>
++#include <linux/regulator/consumer.h>
++#include <linux/units.h>
++#include <media/v4l2-cci.h>
++#include <media/v4l2-ctrls.h>
++#include <media/v4l2-device.h>
++#include <media/v4l2-fwnode.h>
++
++#include "sensor-regs-fw.h"
++
++#define GC2375H_I2C_ADDR		0x17
++#define GC2375H_LINK_FREQ		(390ULL * HZ_PER_MHZ)
++#define GC2375H_PIXEL_RATE		(78ULL * HZ_PER_MHZ)	/* one lane, 10 bits */
++#define GC2375H_MCLK_FREQ		(24 * HZ_PER_MHZ)
++
++#define GC2375H_REG_CHIP_ID		CCI_REG16(0xf0)
++#define GC2375H_CHIP_ID			0x2375
++#define GC2375H_REG_PAGE		CCI_REG8(0xfe)
++#define GC2375H_REG_STREAM		CCI_REG8(0xef)
++#define GC2375H_STREAM_ON		0x90
++#define GC2375H_REG_EXPOSURE		CCI_REG16(0x03)
++#define GC2375H_REG_VB			CCI_REG16(0x07)
++#define GC2375H_REG_DGAIN		CCI_REG16(0xb1)		/* 256 = 1x */
++#define GC2375H_REG_AGAIN		CCI_REG8(0xb6)
++
++#define GC2375H_WIDTH			1600
++#define GC2375H_HEIGHT			1200
++#define GC2375H_HTS			2080
++#define GC2375H_VTS			1272
++#define GC2375H_VB_OFFSET		24	/* blanking lines not counted in VB */
++#define GC2375H_VB_MAX			0x1fff
++#define GC2375H_EXPOSURE_MIN		4
++#define GC2375H_EXPOSURE_MARGIN		16
++#define GC2375H_GAIN_UNIT		64
++#define GC2375H_GAIN_MAX		(16 * GC2375H_GAIN_UNIT)
++#define GC2375H_CODE			MEDIA_BUS_FMT_SRGGB10_1X10
++
++/* Analogue gain steps of register 0xb6, the rest is digital */
++static const u16 gc2375h_again[] = { 64, 92, 128, 182, 254, 363, 521 };
++
++static const char * const gc2375h_supply_names[] = { "dovdd", "avdd", "dvdd" };
++static const s64 gc2375h_link_freq_menu[] = { GC2375H_LINK_FREQ };
++
++struct gc2375h {
++	struct device *dev;
++	struct regmap *regmap;
++	struct clk *mclk;
++	struct gpio_desc *pd_gpio;
++	struct regulator_bulk_data supplies[ARRAY_SIZE(gc2375h_supply_names)];
++	struct v4l2_subdev sd;
++	struct media_pad pad;
++	struct v4l2_ctrl_handler ctrl_handler;
++	struct v4l2_ctrl *exposure;
++	struct sensor_regs_list regs;
++};
++
++static inline struct gc2375h *to_gc2375h(struct v4l2_subdev *sd)
++{
++	return container_of(sd, struct gc2375h, sd);
++}
++
++static int gc2375h_set_gain(struct gc2375h *gc, unsigned int gain)
++{
++	unsigned int i = ARRAY_SIZE(gc2375h_again) - 1;
++	int ret = 0;
++
++	while (i && gain < gc2375h_again[i])
++		i--;
++	cci_write(gc->regmap, GC2375H_REG_AGAIN, i, &ret);
++	cci_write(gc->regmap, GC2375H_REG_DGAIN, 256 * gain / gc2375h_again[i], &ret);
++
++	return ret;
++}
++
++static int gc2375h_set_ctrl(struct v4l2_ctrl *ctrl)
++{
++	struct gc2375h *gc = container_of(ctrl->handler, struct gc2375h, ctrl_handler);
++	int ret = 0;
++
++	if (ctrl->id == V4L2_CID_VBLANK)
++		__v4l2_ctrl_modify_range(gc->exposure, GC2375H_EXPOSURE_MIN,
++					 GC2375H_HEIGHT + ctrl->val - GC2375H_EXPOSURE_MARGIN,
++					 1, gc->exposure->default_value);
++
++	if (!pm_runtime_get_if_active(gc->dev))
++		return 0;
++
++	cci_write(gc->regmap, GC2375H_REG_PAGE, 0, &ret);
++	switch (ctrl->id) {
++	case V4L2_CID_ANALOGUE_GAIN:
++		ret = ret ?: gc2375h_set_gain(gc, ctrl->val);
++		break;
++	case V4L2_CID_EXPOSURE:
++		cci_write(gc->regmap, GC2375H_REG_EXPOSURE, ctrl->val, &ret);
++		break;
++	case V4L2_CID_VBLANK:
++		cci_write(gc->regmap, GC2375H_REG_VB, ctrl->val - GC2375H_VB_OFFSET, &ret);
++		break;
++	default:
++		ret = -EINVAL;
++		break;
++	}
++	pm_runtime_put(gc->dev);
++
++	return ret;
++}
++
++static const struct v4l2_ctrl_ops gc2375h_ctrl_ops = {
++	.s_ctrl = gc2375h_set_ctrl,
++};
++
++static int gc2375h_init_controls(struct gc2375h *gc)
++{
++	struct v4l2_ctrl_handler *hdl = &gc->ctrl_handler;
++	const struct v4l2_ctrl_ops *ops = &gc2375h_ctrl_ops;
++	struct v4l2_fwnode_device_properties props;
++	struct v4l2_ctrl *ctrl;
++	int ret;
++
++	v4l2_ctrl_handler_init(hdl, 8);
++
++	ctrl = v4l2_ctrl_new_int_menu(hdl, ops, V4L2_CID_LINK_FREQ, 0, 0,
++				      gc2375h_link_freq_menu);
++	if (ctrl)
++		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
++	v4l2_ctrl_new_std(hdl, ops, V4L2_CID_PIXEL_RATE, GC2375H_PIXEL_RATE,
++			  GC2375H_PIXEL_RATE, 1, GC2375H_PIXEL_RATE);
++	ctrl = v4l2_ctrl_new_std(hdl, ops, V4L2_CID_HBLANK, GC2375H_HTS - GC2375H_WIDTH,
++				 GC2375H_HTS - GC2375H_WIDTH, 1, GC2375H_HTS - GC2375H_WIDTH);
++	if (ctrl)
++		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
++	v4l2_ctrl_new_std(hdl, ops, V4L2_CID_VBLANK, GC2375H_VTS - GC2375H_HEIGHT,
++			  GC2375H_VB_MAX + GC2375H_VB_OFFSET, 1, GC2375H_VTS - GC2375H_HEIGHT);
++	gc->exposure = v4l2_ctrl_new_std(hdl, ops, V4L2_CID_EXPOSURE, GC2375H_EXPOSURE_MIN,
++					 GC2375H_VTS - GC2375H_EXPOSURE_MARGIN, 1, 1125);
++	v4l2_ctrl_new_std(hdl, ops, V4L2_CID_ANALOGUE_GAIN, GC2375H_GAIN_UNIT,
++			  GC2375H_GAIN_MAX, 1, GC2375H_GAIN_UNIT);
++
++	ret = v4l2_fwnode_device_parse(gc->dev, &props);
++	if (!ret)
++		ret = v4l2_ctrl_new_fwnode_properties(hdl, ops, &props);
++	if (ret) {
++		v4l2_ctrl_handler_free(hdl);
++		return ret;
++	}
++	gc->sd.ctrl_handler = hdl;
++
++	return 0;
++}
++
++static int gc2375h_enable_streams(struct v4l2_subdev *sd, struct v4l2_subdev_state *state,
++				  u32 pad, u64 streams_mask)
++{
++	struct gc2375h *gc = to_gc2375h(sd);
++	int ret;
++
++	ret = pm_runtime_resume_and_get(gc->dev);
++	if (ret)
++		return ret;
++
++	cci_multi_reg_write(gc->regmap, gc->regs.regs, gc->regs.num_regs, &ret);
++	ret = ret ?: __v4l2_ctrl_handler_setup(sd->ctrl_handler);
++	cci_write(gc->regmap, GC2375H_REG_PAGE, 0, &ret);
++	cci_write(gc->regmap, GC2375H_REG_STREAM, GC2375H_STREAM_ON, &ret);
++	if (ret) {
++		dev_err(gc->dev, "failed to start streaming: %d\n", ret);
++		pm_runtime_put_autosuspend(gc->dev);
++	}
++
++	return ret;
++}
++
++static int gc2375h_disable_streams(struct v4l2_subdev *sd, struct v4l2_subdev_state *state,
++				   u32 pad, u64 streams_mask)
++{
++	struct gc2375h *gc = to_gc2375h(sd);
++	int ret = 0;
++
++	cci_write(gc->regmap, GC2375H_REG_PAGE, 0, &ret);
++	cci_write(gc->regmap, GC2375H_REG_STREAM, 0, &ret);
++	if (ret)
++		dev_err(gc->dev, "failed to stop streaming: %d\n", ret);
++	pm_runtime_put_autosuspend(gc->dev);
++
++	return ret;
++}
++
++static int gc2375h_set_fmt(struct v4l2_subdev *sd, const struct v4l2_subdev_client_info *ci,
++			   struct v4l2_subdev_state *state, struct v4l2_subdev_format *fmt)
++{
++	struct v4l2_mbus_framefmt *f = &fmt->format;
++
++	f->code = GC2375H_CODE;
++	f->width = GC2375H_WIDTH;
++	f->height = GC2375H_HEIGHT;
++	f->field = V4L2_FIELD_NONE;
++	f->colorspace = V4L2_COLORSPACE_SRGB;
++	f->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
++	f->quantization = V4L2_QUANTIZATION_FULL_RANGE;
++	f->xfer_func = V4L2_XFER_FUNC_NONE;
++	*v4l2_subdev_state_get_format(state, 0) = *f;
++
++	return 0;
++}
++
++static int gc2375h_enum_mbus_code(struct v4l2_subdev *sd, struct v4l2_subdev_state *state,
++				  struct v4l2_subdev_mbus_code_enum *code)
++{
++	if (code->index)
++		return -EINVAL;
++	code->code = GC2375H_CODE;
++
++	return 0;
++}
++
++static int gc2375h_enum_frame_size(struct v4l2_subdev *sd, struct v4l2_subdev_state *state,
++				   struct v4l2_subdev_frame_size_enum *fse)
++{
++	if (fse->index || fse->code != GC2375H_CODE)
++		return -EINVAL;
++	fse->min_width = GC2375H_WIDTH;
++	fse->max_width = GC2375H_WIDTH;
++	fse->min_height = GC2375H_HEIGHT;
++	fse->max_height = GC2375H_HEIGHT;
++
++	return 0;
++}
++
++static int gc2375h_init_state(struct v4l2_subdev *sd, struct v4l2_subdev_state *state)
++{
++	struct v4l2_subdev_format fmt = { .which = V4L2_SUBDEV_FORMAT_TRY };
++
++	return gc2375h_set_fmt(sd, NULL, state, &fmt);
++}
++
++static const struct v4l2_subdev_video_ops gc2375h_video_ops = {
++	.s_stream = v4l2_subdev_s_stream_helper,
++};
++
++static const struct v4l2_subdev_pad_ops gc2375h_pad_ops = {
++	.set_fmt = gc2375h_set_fmt,
++	.get_fmt = v4l2_subdev_get_fmt,
++	.enum_mbus_code = gc2375h_enum_mbus_code,
++	.enum_frame_size = gc2375h_enum_frame_size,
++	.enable_streams = gc2375h_enable_streams,
++	.disable_streams = gc2375h_disable_streams,
++};
++
++static const struct v4l2_subdev_ops gc2375h_subdev_ops = {
++	.video = &gc2375h_video_ops,
++	.pad = &gc2375h_pad_ops,
++};
++
++static const struct v4l2_subdev_internal_ops gc2375h_internal_ops = {
++	.init_state = gc2375h_init_state,
++};
++
++static const struct media_entity_operations gc2375h_entity_ops = {
++	.link_validate = v4l2_subdev_link_validate,
++};
++
++static int gc2375h_power_on(struct device *dev)
++{
++	struct gc2375h *gc = to_gc2375h(dev_get_drvdata(dev));
++	int ret;
++
++	gpiod_set_value_cansleep(gc->pd_gpio, 1);
++	ret = regulator_bulk_enable(ARRAY_SIZE(gc->supplies), gc->supplies);
++	if (ret)
++		return ret;
++	ret = clk_prepare_enable(gc->mclk);
++	if (ret) {
++		regulator_bulk_disable(ARRAY_SIZE(gc->supplies), gc->supplies);
++		return ret;
++	}
++	usleep_range(5000, 6000);
++	gpiod_set_value_cansleep(gc->pd_gpio, 0);
++	usleep_range(10000, 11000);
++
++	return 0;
++}
++
++static int gc2375h_power_off(struct device *dev)
++{
++	struct gc2375h *gc = to_gc2375h(dev_get_drvdata(dev));
++
++	gpiod_set_value_cansleep(gc->pd_gpio, 1);
++	clk_disable_unprepare(gc->mclk);
++	regulator_bulk_disable(ARRAY_SIZE(gc->supplies), gc->supplies);
++
++	return 0;
++}
++
++static void gc2375h_unregister_i2c(void *client)
++{
++	i2c_unregister_device(client);
++}
++
++static int gc2375h_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct i2c_client *i2c;
++	struct gc2375h *gc;
++	unsigned int i;
++	u64 id = 0;
++	int ret;
++
++	gc = devm_kzalloc_obj(dev, *gc);
++	if (!gc)
++		return -ENOMEM;
++	gc->dev = dev;
++	v4l2_i2c_subdev_init(&gc->sd, client, &gc2375h_subdev_ops);
++
++	i2c = client;
++	if (client->addr != GC2375H_I2C_ADDR) {
++		i2c = i2c_new_ancillary_device(client, "gc2375h", GC2375H_I2C_ADDR);
++		if (IS_ERR(i2c))
++			return dev_err_probe(dev, PTR_ERR(i2c), "no I2C address\n");
++		ret = devm_add_action_or_reset(dev, gc2375h_unregister_i2c, i2c);
++		if (ret)
++			return ret;
++	}
++	gc->regmap = devm_cci_regmap_init_i2c(i2c, 8);
++	if (IS_ERR(gc->regmap))
++		return dev_err_probe(dev, PTR_ERR(gc->regmap), "failed to init CCI\n");
++
++	gc->mclk = devm_v4l2_sensor_clk_get(dev, NULL);
++	if (IS_ERR(gc->mclk))
++		return dev_err_probe(dev, PTR_ERR(gc->mclk), "failed to get the clock\n");
++	if (clk_get_rate(gc->mclk) != GC2375H_MCLK_FREQ)
++		return dev_err_probe(dev, -EINVAL, "the clock has to be 24 MHz\n");
++
++	gc->pd_gpio = devm_gpiod_get(dev, "powerdown", GPIOD_OUT_HIGH);
++	if (IS_ERR(gc->pd_gpio))
++		return dev_err_probe(dev, PTR_ERR(gc->pd_gpio), "no powerdown GPIO\n");
++
++	for (i = 0; i < ARRAY_SIZE(gc->supplies); i++)
++		gc->supplies[i].supply = gc2375h_supply_names[i];
++	ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(gc->supplies), gc->supplies);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to get supplies\n");
++
++	ret = gc2375h_power_on(dev);
++	if (ret)
++		return ret;
++	ret = cci_read(gc->regmap, GC2375H_REG_CHIP_ID, &id, NULL);
++	if (ret || id != GC2375H_CHIP_ID) {
++		dev_info(dev, "no GC2375H here (id %04llx, %d)\n", id, ret);
++		ret = -ENODEV;
++		goto power_off;
++	}
++
++	ret = sensor_regs_load(dev, &gc->regs, 1);
++	if (ret)
++		goto power_off;
++	ret = gc2375h_init_controls(gc);
++	if (ret)
++		goto power_off;
++
++	gc->sd.state_lock = gc->ctrl_handler.lock;
++	gc->sd.internal_ops = &gc2375h_internal_ops;
++	gc->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
++	gc->sd.entity.ops = &gc2375h_entity_ops;
++	gc->sd.entity.function = MEDIA_ENT_F_CAM_SENSOR;
++	gc->pad.flags = MEDIA_PAD_FL_SOURCE;
++	ret = media_entity_pads_init(&gc->sd.entity, 1, &gc->pad);
++	if (ret)
++		goto free_controls;
++	ret = v4l2_subdev_init_finalize(&gc->sd);
++	if (ret)
++		goto entity_cleanup;
++
++	pm_runtime_set_active(dev);
++	pm_runtime_enable(dev);
++	ret = v4l2_async_register_subdev_sensor(&gc->sd);
++	if (ret) {
++		dev_err_probe(dev, ret, "failed to register the sensor\n");
++		goto subdev_cleanup;
++	}
++	pm_runtime_set_autosuspend_delay(dev, 1000);
++	pm_runtime_use_autosuspend(dev);
++	pm_runtime_idle(dev);
++
++	return 0;
++
++subdev_cleanup:
++	pm_runtime_disable(dev);
++	pm_runtime_set_suspended(dev);
++	v4l2_subdev_cleanup(&gc->sd);
++entity_cleanup:
++	media_entity_cleanup(&gc->sd.entity);
++free_controls:
++	v4l2_ctrl_handler_free(&gc->ctrl_handler);
++power_off:
++	gc2375h_power_off(dev);
++
++	return ret;
++}
++
++static void gc2375h_remove(struct i2c_client *client)
++{
++	struct v4l2_subdev *sd = i2c_get_clientdata(client);
++	struct device *dev = &client->dev;
++
++	v4l2_async_unregister_subdev(sd);
++	v4l2_subdev_cleanup(sd);
++	media_entity_cleanup(&sd->entity);
++	v4l2_ctrl_handler_free(sd->ctrl_handler);
++	pm_runtime_disable(dev);
++	if (!pm_runtime_status_suspended(dev)) {
++		gc2375h_power_off(dev);
++		pm_runtime_set_suspended(dev);
++	}
++}
++
++static const struct dev_pm_ops gc2375h_pm_ops = {
++	SET_RUNTIME_PM_OPS(gc2375h_power_off, gc2375h_power_on, NULL)
++};
++
++static const struct of_device_id gc2375h_of_match[] = {
++	{ .compatible = "galaxycore,gc2375h" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, gc2375h_of_match);
++
++static struct i2c_driver gc2375h_i2c_driver = {
++	.driver = {
++		.name = "gc2375h",
++		.pm = &gc2375h_pm_ops,
++		.of_match_table = gc2375h_of_match,
++	},
++	.probe = gc2375h_probe,
++	.remove = gc2375h_remove,
++};
++module_i2c_driver(gc2375h_i2c_driver);
++
++MODULE_DESCRIPTION("GalaxyCore GC2375H image sensor driver");
++MODULE_LICENSE("GPL");
+-- 
+2.43.0
+

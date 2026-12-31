@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: benoirczar-ml <266089682+benoirczar-ml@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 22:45:31 +0100
+Subject: [PATCH 33/33] media: ov8856: set the external clock rate
+
+The driver works with 19.2 MHz only and just warned about any other rate.
+The Redmi Note 8T has this sensor or an S5K4H7, which needs 24 MHz, behind
+the same clock.
+---
+ drivers/media/i2c/ov8856.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/drivers/media/i2c/ov8856.c b/drivers/media/i2c/ov8856.c
+index 1c879e461..cddf3c4a5 100644
+--- a/drivers/media/i2c/ov8856.c
++++ b/drivers/media/i2c/ov8856.c
+@@ -2283,6 +2283,11 @@ static int ov8856_get_hwcfg(struct ov8856 *ov8856)
+ 		return dev_err_probe(dev, PTR_ERR(ov8856->xvclk),
+ 				     "could not get xvclk clock\n");
+ 
++	/* the register tables are made for this rate only */
++	ret = clk_set_rate(ov8856->xvclk, OV8856_XVCLK_19_2);
++	if (ret)
++		dev_warn(dev, "could not set external clock rate: %d", ret);
++
+ 	xvclk_rate = clk_get_rate(ov8856->xvclk);
+ 	if (xvclk_rate != OV8856_XVCLK_19_2)
+ 		dev_warn(dev, "external clock rate %u is unsupported",
+-- 
+2.43.0
+

@@ -4,11 +4,17 @@ Zwykły Linux 7.4 z kernel.org i Ubuntu 24.04 uruchamiane wprost z pamięci tele
 
 *English: [README.md](README.md)*
 
-> **Uwaga.** Instalacja kasuje Androida i wszystkie dane, a pomyłka przy partycjach może trwale odebrać telefonowi sieć. Robisz to na własną odpowiedzialność. Instrukcja powstała z notatek z jednego telefonu i **nikt nie przeszedł jej jeszcze od zera**.
+> **Uwaga.** Instalacja kasuje Androida i wszystkie dane, a pomyłka przy partycjach może trwale odebrać telefonowi sieć. Robisz to na własną odpowiedzialność. Gotowy obraz został wgrany od zera na jeden telefon.
+
+## Gotowy obraz
+
+W [Releases](https://github.com/benoirczar-ml/redmi-note8t-linux/releases) leży obraz do wgrania przez fastboot: Debian 13, to jądro i te narzędzia. Ma klawiaturę na ekranie i krótki kreator WiFi, strefy czasowej i limitu ładowania, więc po wgraniu komputer nie jest potrzebny. Najpierw przeczytaj [INSTALL.md](INSTALL.md) (po angielsku).
+
+To Debian, a nie Ubuntu, bo przerobionego Ubuntu nie wolno rozdawać bez umowy z Canonical.
 
 ## Co działa
 
-Sprawdzone na jednym telefonie (panel EBBG).
+Sprawdzone na dwóch telefonach, oba z panelem EBBG. Miały w środku różne aparaty.
 
 | Element | Stan |
 |---|---|
@@ -19,7 +25,7 @@ Sprawdzone na jednym telefonie (panel EBBG).
 | Bateria, ładowanie, limit ładowania | działa; powyżej limitu telefon zasila kabel, a bateria stoi |
 | GPU Adreno 610 | działa |
 | Sprzętowe wideo (H.264, HEVC, VP9) | działa; używać GStreamera, nie `h264_v4l2m2m` z ffmpeg |
-| Aparaty (5 sztuk) | robią zdjęcia z automatyczną ekspozycją i kolorami; główny na testowym telefonie działa na 2 z 4 linii (15 kl./s) |
+| Aparaty (5 sztuk) | robią zdjęcia z automatyczną ekspozycją i kolorami; główny na jednym z telefonów działa na 2 z 4 linii (15 kl./s); przedniego na drugim telefonie nie próbowaliśmy |
 | Głośnik z ochroną, słuchawka, mikrofony | działa |
 | Akcelerometr, żyroskop, kompas, światło | działa; kompas wymaga kalibracji |
 | Czujnik zbliżeniowy | odczyt jest, ale na testowym telefonie stale pokazuje „blisko”, tak samo jak w Androidzie |
@@ -27,8 +33,7 @@ Sprawdzone na jednym telefonie (panel EBBG).
 | LTE: rejestracja, USSD, odbiór SMS, dane | działa z ograniczeniami |
 | Obraz na telewizorze (Miracast) | działa, 1080p30 |
 | Dotyk | działa, także jako gładzik do pulpitu na telewizorze |
-| Ekran | działa; obraz sprawdzony pod latarką, bo na testowym telefonie uszkodzone jest podświetlenie |
-| **Podświetlenie** | sterownik napisany, **niesprawdzony** |
+| Ekran i podświetlenie | działają; podświetlenie sprawdzone tylko z układem LM3697, pierwszy telefon ma je uszkodzone |
 | Wibracja, gniazdo słuchawkowe, rozmowy | nie działa albo niesprawdzone |
 | Czytnik linii papilarnych | nie działa, wymaga zamkniętego programu |
 
@@ -45,7 +50,7 @@ Zmierzone na telefonie, średnia z minuty, zasilanie z baterii, WiFi włączone,
 | Pulpit 1080p na telewizorze, ekran telefonu zgaszony | 3,5% | 487 MB | 0,70 W | ok. 17 h |
 
 - Telefon ma 3,5 GB pamięci dostępnej dla systemu i 48 GB na dane.
-- Pomiar z włączonym ekranem jest **bez podświetlenia**, bo na testowym telefonie nie działa. Ze sprawnym będzie wyraźnie więcej.
+- Pomiar z włączonym ekranem jest **bez podświetlenia**, bo na mierzonym telefonie nie działa. Ze sprawnym będzie wyraźnie więcej.
 - Czas na baterii policzony dla fabrycznej pojemności 4000 mAh. Zużyta bateria wytrzyma krócej.
 - Najcieplejsze miejsce miało we wszystkich trzech stanach 37°C.
 - **Dysk:** 3 GB razem z narzędziami, pulpitem i kompilatorem, z czego 0,9 GB to dziennik i pamięć podręczna `apt`, które można wyczyścić.
@@ -53,7 +58,7 @@ Zmierzone na telefonie, średnia z minuty, zasilanie z baterii, WiFi włączone,
 
 ## Co zrobiliśmy i jak to działa
 
-Oficjalny Linux zna już ten procesor (Snapdragon 665, SM6125) i podstawowy opis telefonu. Brakowało sterowników do większości układów na płycie albo miały błędy. Stąd 31 łatek, opis sprzętu (`opis/willow-serwer.dts`) i skrypty dla Ubuntu.
+Oficjalny Linux zna już ten procesor (Snapdragon 665, SM6125) i podstawowy opis telefonu. Brakowało sterowników do większości układów na płycie albo miały błędy. Stąd 36 łatek, opis sprzętu (`opis/willow-serwer.dts`) i skrypty dla Ubuntu.
 
 ### Start systemu
 Bootloader Xiaomi uruchamia nasze jądro z partycji `boot`, tak jak uruchamiałby Androida. Mały program startowy szuka partycji z Ubuntu, blokuje zapis na wszystkie pozostałe i przekazuje sterowanie do zwykłego systemd. Dalej to normalne Ubuntu: `apt`, SSH, usługi.
@@ -81,10 +86,21 @@ Dane z karty SIM idą przez układ IPA, do którego dopisaliśmy obsługę tego 
 Polecenie `ekran-stan` czyta rejestry łącza i pokazuje, czy obraz płynie, nawet gdy ekran jest ciemny.
 
 ### Dźwięk
-Dźwięk przechodzi przez osobny procesor (ADSP), a głośnik napędza wzmacniacz MAX98937 z własnym sterownikiem. Głośnik chroni fabryczny algorytm w ADSP, który na bieżąco mierzy opór cewki i z niego liczy temperaturę. **Bez działającej ochrony sterownik odmawia grania.** W próbie na pełnej głośności cewka zatrzymała się na 82°C przy progu 95°C.
+Dźwięk przechodzi przez osobny procesor (ADSP), a głośnik napędza wzmacniacz MAX98937 z własnym sterownikiem. Głośnik chroni fabryczny algorytm w ADSP, który na bieżąco mierzy opór cewki i z niego liczy temperaturę. **Bez działającej ochrony sterownik odmawia grania.** Telefony bez fabrycznej kalibracji startują z wartością przeciętnego głośnika, a `dzwiek kalibruj` mierzy prawdziwą. W próbie na pełnej głośności cewka zatrzymała się na 82°C przy progu 95°C.
 
 ### Aparaty
-Trzy matryce (S5KGM1, OV13855, S5K4H7) dostały własne sterowniki, a dwie OV02A10 poprawiony istniejący. Poprawiliśmy też tor obrazu, bo na jednym wejściu wiszą po dwa aparaty. Surowy obraz przerabia skrypt `zdjecie`: sam dobiera ekspozycję, ostrość i kolory, uśrednia klatki i obraca zdjęcie według akcelerometru.
+Cztery matryce (S5KGM1, OV13855, S5K4H7, GC2375H) dostały własne sterowniki, a OV02A10 i OV8856 poprawione istniejące. Xiaomi składało ten sam model z różnych części:
+
+| Aparat | Spotkane matryce |
+|---|---|
+| Główny | S5KGM1 |
+| Szeroki | S5K4H7 albo OV8856 |
+| Makro | OV02A10 albo GC2375H |
+| Głębia | OV02A10 |
+| Przedni | OV13855 |
+
+Jedno jądro obsługuje oba zestawy. Matryca bez sterownika nie blokuje już pozostałych, a `dmesg` podaje ją jako `sensor ... is missing`. Oprogramowanie telefonu wymienia jeszcze IMX582, OV13B10, GC02M1 i Hi259; tych tu na razie nie ma.
+ Poprawiliśmy też tor obrazu, bo na jednym wejściu wiszą po dwa aparaty. Surowy obraz przerabia skrypt `zdjecie`: sam dobiera ekspozycję, ostrość i kolory, uśrednia klatki i obraca zdjęcie według akcelerometru.
 
 ### Wideo i telewizor
 Koder i dekoder Venus pracują sprzętowo. `tv-ekran` to własny nadajnik Miracast: zestawia WiFi Direct z telewizorem i wysyła pulpit albo film w 1080p. Pulpit jest przeliczany tylko wtedy, gdy coś się na nim zmienia, więc całość zajmuje ok. 3% procesora.
@@ -95,6 +111,7 @@ Koder i dekoder Venus pracują sprzętowo. `tv-ekran` to własny nadajnik Miraca
 Własny sterownik ładowania PMI632 dobiera prąd do źródła (500 mA z portu USB, do 1500 mA z ładowarki) i do temperatury baterii. Po dojściu do limitu, np. 80%, telefon żyje z kabla, a przez baterię nie płynie prąd. Przy pustej baterii system sam się zamyka.
 
 ### Pozostałe
+- **Luźny kabel USB** (nic na drugim końcu) przełączał port dwa razy na sekundę. Teraz po trzech próbach powinien robić przerwę; tego jeszcze nie sprawdziliśmy.
 - **Czujniki** obsługuje ADSP, a wyniki czyta polecenie `czujniki`.
 - **GPS** działa w modemie, bez internetu. Pierwsza pozycja zajęła 6,5 minuty przy oknie, kolejna sekundę.
 - **Przycisk zasilania:** krótkie naciśnięcie gasi i włącza ekran, przytrzymanie 5 sekund wyłącza telefon.
@@ -102,7 +119,7 @@ Własny sterownik ładowania PMI632 dobiera prąd do źródła (500 mA z portu U
 
 ## Zamknięte pliki
 
-Tego repozytorium **nie wystarczy** pobrać. Oprogramowanie modemu, WiFi, procesora dźwięku, dotyku i GPU oraz ustawienia trzech aparatów należą do Qualcomma i Xiaomi, więc ich tu nie ma. Skrypt `willow-firmware` kopiuje je z partycji Twojego telefonu, tylko do odczytu. Wyjątek to `qcom/a630_sqe.fw`, który weź z projektu [linux-firmware](https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git).
+Tego repozytorium **nie wystarczy** pobrać. Oprogramowanie modemu, WiFi, procesora dźwięku, dotyku i GPU oraz ustawienia czterech matryc należą do Qualcomma i Xiaomi, więc ich tu nie ma. Skrypt `willow-firmware` kopiuje je z partycji Twojego telefonu, tylko do odczytu. Wyjątek to `qcom/a630_sqe.fw`, który weź z projektu [linux-firmware](https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git).
 
 Dlatego partycje `modem`, `vendor`, `dsp`, `bluetooth` i `persist` muszą zostać nietknięte.
 
@@ -110,7 +127,8 @@ Dlatego partycje `modem`, `vendor`, `dsp`, `bluetooth` i `persist` muszą zosta�
 
 ```
 ./buduj.sh                      # jądro, moduły, obraz boot
-./rootfs.sh ~/.ssh/klucz.pub    # Ubuntu
+./rootfs.sh ~/.ssh/klucz.pub    # Ubuntu z Twoim kluczem, dla siebie
+./obraz.sh                      # obraz Debiana do wgrania, taki jak w Releases
 ```
 
 Warianty opisu sprzętu, np. `OPCJE="-DBEZ_EKRANU" ./buduj.sh`:
@@ -122,9 +140,9 @@ Warianty opisu sprzętu, np. `OPCJE="-DBEZ_EKRANU" ./buduj.sh`:
 | `-DBEZ_PODSWIETLENIA` | układ podświetlenia nie odpowiada |
 | `-DBEZ_EKRANU` | działa dotyk, a obrazu nie ma: ekran służy jako gładzik do pulpitu na telewizorze |
 
-## Instalacja w skrócie
+## Instalacja własnego Ubuntu w skrócie
 
-1. Odblokuj bootloader (Mi Unlock) i wgraj TWRP na partycję `recovery`.
+1. Odblokuj bootloader (Mi Unlock) i wgraj TWRP na partycję `recovery`. Wejdź do niego od razu zasilaniem i podgłaśnianiem: MIUI przy każdym starcie przywraca własne recovery, a `fastboot boot` tu nie działa.
 2. **Zrób pełną kopię wszystkich partycji** i trzymaj ją poza telefonem. Kopia `modemst1`, `modemst2`, `fsg` i `persist` zawiera IMEI i kalibrację tego egzemplarza: nie publikuj jej i nie wgrywaj na inny telefon.
 3. Z TWRP sformatuj `userdata` jako ext4 z etykietą `willow-emmc` i rozpakuj na nią `rootfs.tar`.
 4. Wpisz sieć w `/etc/wpa_supplicant/wpa_supplicant-wlan0.conf` (obok jest przykład).
@@ -143,7 +161,7 @@ Czujniki potrzebują dodatkowo programu `hexagonrpcd` z projektu [hexagonrpc](ht
 
 - **[Huabin1010, ginkgo-mainline-linux](https://github.com/Huabin1010/ginkgo-mainline-linux)** (GPL-2.0): Linux na bliźniaczym Redmi Note 8. Od jego obrazu zaczęły się nasze próby. Z jego pracy pochodzi podstawa konfiguracji jądra, przyczyna czarnego ekranu razem z rozwiązaniem oraz jedno ustawienie podświetlenia.
 - **Barnabas Czeman** i **Gabriel Gonzales**: opis Redmi Note 8 i 8T w oficjalnym Linuksie, na którym stoi nasz.
-- **Vladimir Zapolskiy (Linaro)**: sterownik matrycy S5KJN1, z którego powstały sterowniki trzech aparatów.
+- **Vladimir Zapolskiy (Linaro)**: sterownik matrycy S5KJN1, z którego powstały sterowniki trzech matryc.
 - **Xiaomi**: źródła jądra `ginkgo-q-oss` (GPL), z których wiadomo, jak sterować dotykiem, ładowaniem, napięciami ekranu i podświetleniem.
 - **linux-msm** i autorzy Linuksa: cała reszta.
 

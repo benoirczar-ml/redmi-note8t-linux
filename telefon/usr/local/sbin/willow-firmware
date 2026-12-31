@@ -35,9 +35,12 @@ def dsm(cel):
     """strojenie ochrony glosnika: naglowek + kalibracja tego egzemplarza + tabela 70 parametrow z ACDB"""
     kal = glob.glob(M + '/persist/audio/*calib_l*') or glob.glob(M + '/persist/**/*calib_l*', recursive=True)
     a = open(M + '/vendor/etc/acdbdata/IDP/IDP_Speaker_cal.acdb', 'rb').read(); i = a.find(struct.pack('<II', 70, 0x01000001))
-    if not kal or i < 0: print('BRAK danych glosnika, zostanie bez ochrony DSM'); return
-    k = open(kal[0], 'rb').read()[:4]
-    open(os.path.join(cel, W, 'dsm.bin'), 'wb').write(b'WDSM' + k + a[i:i + 4 + 70 * 8]); print('dsm.bin: kalibracja', os.path.basename(kal[0]))
+    kal += glob.glob(M + '/persist/*calib_l*')
+    if i < 0: print('BRAK danych glosnika, nie bedzie gral'); return
+    if kal: k, skad = open(kal[0], 'rb').read()[:4], os.path.basename(kal[0])
+    else:                                                   # czesc telefonow nie ma kalibracji: opor sredniego glosnika z tabeli
+        t = struct.unpack_from('<140I', a, i + 4); k = struct.pack('<I', t[t.index(0x01000006) + 1]); skad = 'srednia producenta, dostrojenie: dzwiek kalibruj'
+    open(os.path.join(cel, W, 'dsm.bin'), 'wb').write(b'WDSM' + k + a[i:i + 4 + 70 * 8]); print('dsm.bin: kalibracja', skad)
 
 
 def aparaty(cel):

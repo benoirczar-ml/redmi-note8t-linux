@@ -1,14 +1,17 @@
 #!/bin/bash
 # kam-start glowny|przod|szeroki|glebia|makro [SZERxWYS] : laduje sterowniki i ustawia tor wybranego aparatu do /dev/kamera
-lsmod | grep -q qcom_camss || { modprobe i2c-qcom-cci; for m in dw9719 ov02a10 s5kgm1 ov13855 s5k4h7 qcom-camss; do modprobe $m; done; sleep 4; }
+lsmod | grep -q qcom_camss || { modprobe i2c-qcom-cci; for m in dw9719 ov02a10 gc2375h s5kgm1 ov13855 s5k4h7 ov8856 qcom-camss; do modprobe $m; done; sleep 4; }
 case ${1:-glowny} in
  glowny)  N=s5kgm1;  B=0; A=002d; P=0; W=4000x3000;;
  glebia)  N=ov02a10; B=0; A=003d; P=1; W=1600x1200;;
  makro)   N=ov02a10; B=1; A=003d; P=1; W=1600x1200;;
  przod)   N=ov13855; B=1; A=0036; P=2; W=4224x3136;;
  szeroki) N=s5k4h7;  B=1; A=0010; P=2; W=3264x2448;;
+ # ten sam telefon ma jedna z dwoch matryc szerokich
  *) echo "nie znam: $1"; exit 1;;
 esac
+if [ "$1" = szeroki ] && media-ctl -d /dev/media0 -p | grep -q "ov8856 "; then N=ov8856; W=3280x2464; fi
+if [ "$N" = ov02a10 ]; then for d in /sys/bus/i2c/drivers/gc2375h/*-003d; do readlink -f $d/of_node | grep -q "i2c-bus@$B/" && N=gc2375h; done; fi
 W=${2:-$W}; M=/dev/media0
 D=$P; [ $P = 2 ] && D=0   # dekodery 2 i 3 nie maja wlasnego VFE, sterownik ich nie wlaczy
 for d in /sys/bus/i2c/devices/*-$A; do readlink -f $d/of_node | grep -q "i2c-bus@$B/" && S="$N $(basename $d)"; done

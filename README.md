@@ -4,11 +4,17 @@ Plain Linux 7.4 from kernel.org and Ubuntu 24.04 running straight from the stora
 
 *Polski: [README.pl.md](README.pl.md)*. Scripts and their comments are in Polish.
 
-> **Warning.** Installing this erases Android and all data, and a mistake with the partitions can take cellular service away from the phone for good. You do this at your own risk. The steps come from notes taken on one phone and **nobody has followed them from scratch yet**.
+> **Warning.** Installing this erases Android and all data, and a mistake with the partitions can take cellular service away from the phone for good. You do this at your own risk. The ready-made image was flashed from scratch to one phone.
+
+## Ready-made image
+
+[Releases](https://github.com/benoirczar-ml/redmi-note8t-linux/releases) have an image to flash with fastboot: Debian 13, this kernel and these tools. It has an on-screen keyboard for the console and a short assistant for WiFi, time zone and the charge limit, so no computer is needed after flashing. Read [INSTALL.md](INSTALL.md) first.
+
+It is Debian and not Ubuntu, because a modified Ubuntu may not be redistributed without an agreement with Canonical.
 
 ## What works
 
-Tested on one phone (EBBG panel).
+Tested on two phones, both with the EBBG panel. They came with different cameras.
 
 | Part | State |
 |---|---|
@@ -19,16 +25,15 @@ Tested on one phone (EBBG panel).
 | Battery, charging, charge limit | works; above the limit the cable powers the phone and the battery rests |
 | Adreno 610 GPU | works |
 | Hardware video (H.264, HEVC, VP9) | works; use GStreamer, not ffmpeg's `h264_v4l2m2m` |
-| Cameras (5) | take photos with automatic exposure and colors; the main one runs on 2 of its 4 lanes on the test phone (15 fps) |
+| Cameras (5) | take photos with automatic exposure and colors; on one of the phones the main one runs on 2 of its 4 lanes (15 fps); the front one was not tried on the second phone |
 | Speaker with protection, earpiece, microphones | works |
 | Accelerometer, gyroscope, compass, light | works; the compass needs calibration |
 | Proximity sensor | readable, but always says "near" on the test phone, just as it did in Android |
 | GPS | works (GPS and GLONASS) |
 | LTE: registration, USSD, receiving SMS, data | works with limits |
 | Desktop on a TV (Miracast) | works, 1080p30 |
-| Touch | works, also as a touchpad for the desktop on a TV |
-| Display | works; the picture was checked with a flashlight, because the test phone has a broken backlight circuit |
-| **Backlight** | driver written, **untested** |
+| Touch | works, with an on-screen keyboard for the console; also as a touchpad for the desktop on a TV |
+| Display and backlight | work; the backlight was checked with the LM3697 chip only, the first phone has a broken backlight circuit |
 | Vibration, headphone jack, voice calls | not working or untested |
 | Fingerprint reader | does not work, needs closed software |
 
@@ -45,7 +50,7 @@ Measured on the phone, averaged over a minute, running from the battery, WiFi on
 | 1080p desktop on a TV, phone screen off | 3.5% | 487 MB | 0.70 W | about 17 h |
 
 - The system has 3.5 GB of memory and 48 GB of storage to work with.
-- The figure with the screen on is **without backlight**, which does not work on the test phone. With a working one it will be clearly higher.
+- The figure with the screen on is **without backlight**, which does not work on the phone measured here. With a working one it will be clearly higher.
 - Battery time is calculated for the factory capacity of 4000 mAh. A worn battery lasts less.
 - The hottest spot was at 37 °C in all three states.
 - **Storage:** 3 GB including tools, desktop and compiler, of which 0.9 GB is the journal and the `apt` cache and can be cleared.
@@ -53,7 +58,7 @@ Measured on the phone, averaged over a minute, running from the battery, WiFi on
 
 ## What was done and how it works
 
-Mainline Linux already knew this chip (Snapdragon 665, SM6125) and had a basic description of the phone. Drivers for most of the parts on the board were missing or had bugs. Hence 31 patches, a hardware description (`opis/willow-serwer.dts`) and scripts for Ubuntu.
+Mainline Linux already knew this chip (Snapdragon 665, SM6125) and had a basic description of the phone. Drivers for most of the parts on the board were missing or had bugs. Hence 36 patches, a hardware description (`opis/willow-serwer.dts`) and scripts for Ubuntu.
 
 ### Boot
 The Xiaomi bootloader starts our kernel from the `boot` partition the way it would start Android. A small init script finds the Ubuntu partition, write-protects all the others and hands over to plain systemd. From there it is ordinary Ubuntu: `apt`, SSH, services.
@@ -81,10 +86,21 @@ Mobile data goes through the IPA block, which gained support for this chip.
 `ekran-stan` reads the link registers and tells whether a picture is flowing even when the screen is dark.
 
 ### Sound
-Sound goes through a separate processor (ADSP), and a MAX98937 amplifier with its own new driver feeds the speaker. The vendor algorithm in the ADSP protects the speaker: it keeps measuring the coil resistance and derives the temperature from it. **Without working protection the driver refuses to play.** At full volume the coil settled at 82 °C against a limit of 95 °C.
+Sound goes through a separate processor (ADSP), and a MAX98937 amplifier with its own new driver feeds the speaker. The vendor algorithm in the ADSP protects the speaker: it keeps measuring the coil resistance and derives the temperature from it. **Without working protection the driver refuses to play.** Phones without a factory calibration start with the value of an average speaker, and `dzwiek kalibruj` measures the real one. At full volume the coil settled at 82 °C against a limit of 95 °C.
 
 ### Cameras
-Three sensors (S5KGM1, OV13855, S5K4H7) got new drivers and the two OV02A10 a corrected existing one. The capture path was fixed too, because pairs of cameras share one input. The `zdjecie` script turns the raw image into a photo: it picks exposure, focus and colors, averages frames and rotates the result by the accelerometer.
+Four sensors (S5KGM1, OV13855, S5K4H7, GC2375H) got new drivers, OV02A10 and OV8856 corrected existing ones. Xiaomi built the same model with different sensors:
+
+| Camera | Seen so far |
+|---|---|
+| Main | S5KGM1 |
+| Wide | S5K4H7 or OV8856 |
+| Macro | OV02A10 or GC2375H |
+| Depth | OV02A10 |
+| Front | OV13855 |
+
+One kernel handles both sets. A sensor without a driver no longer blocks the other cameras; `dmesg` names it as `sensor ... is missing`. The phone software also mentions IMX582, OV13B10, GC02M1 and Hi259, which have no driver here yet.
+ The capture path was fixed too, because pairs of cameras share one input. The `zdjecie` script turns the raw image into a photo: it picks exposure, focus and colors, averages frames and rotates the result by the accelerometer.
 
 ### Video and TV
 The Venus encoder and decoder work in hardware. `tv-ekran` is a Miracast sender of our own: it sets up WiFi Direct with the TV and sends the desktop or a film in 1080p. The desktop is processed only when something on it changes, so it takes about 3% of the CPU.
@@ -98,11 +114,12 @@ A new PMI632 charging driver matches the current to the source (500 mA from a US
 - **Sensors** are handled by the ADSP; the `czujniki` command reads them.
 - **GPS** runs in the modem, without internet. The first fix took 6.5 minutes by a window, the next one a second.
 - **Power button:** a short press turns the screen off and on, holding it for 5 seconds shuts the phone down.
+- **A loose USB cable** (nothing on the far end) used to make the port switch roles twice a second. It should now back off after three tries; this one is not tested yet.
 - **USB** switches by itself between a network link to a computer and host mode for keyboards and card readers.
 
 ## Closed files
 
-This repository is **not enough** on its own. The firmware for the modem, WiFi, audio DSP, touch and GPU and the register settings of three cameras belong to Qualcomm and Xiaomi, so they are not here. `willow-firmware` copies it from the partitions of your own phone, read-only. The exception is `qcom/a630_sqe.fw`, which comes from [linux-firmware](https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git).
+This repository is **not enough** on its own. The firmware for the modem, WiFi, audio DSP, touch and GPU and the register settings of four cameras belong to Qualcomm and Xiaomi, so they are not here. `willow-firmware` copies it from the partitions of your own phone, read-only. The exception is `qcom/a630_sqe.fw`, which comes from [linux-firmware](https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git).
 
 So leave the `modem`, `vendor`, `dsp`, `bluetooth` and `persist` partitions alone.
 
@@ -110,7 +127,8 @@ So leave the `modem`, `vendor`, `dsp`, `bluetooth` and `persist` partitions alon
 
 ```
 ./buduj.sh                    # kernel, modules, boot image
-./rootfs.sh ~/.ssh/key.pub    # Ubuntu
+./rootfs.sh ~/.ssh/key.pub    # Ubuntu with your key, for yourself
+./obraz.sh                    # Debian image to flash, the one in Releases
 ```
 
 Hardware variants, for example `OPCJE="-DBEZ_EKRANU" ./buduj.sh`:
@@ -122,9 +140,9 @@ Hardware variants, for example `OPCJE="-DBEZ_EKRANU" ./buduj.sh`:
 | `-DBEZ_PODSWIETLENIA` | the backlight chip does not answer |
 | `-DBEZ_EKRANU` | touch works but there is no picture: the screen becomes a touchpad for the desktop on a TV |
 
-## Installing, in short
+## Installing your own Ubuntu, in short
 
-1. Unlock the bootloader (Mi Unlock) and flash TWRP to `recovery`.
+1. Unlock the bootloader (Mi Unlock) and flash TWRP to `recovery`. Enter it right away with power and volume up: MIUI puts its own recovery back at every start, and `fastboot boot` does not work here.
 2. **Back up every partition** and keep the copy off the phone. `modemst1`, `modemst2`, `fsg` and `persist` hold the IMEI and calibration of that very phone: do not publish them and do not write them to another one.
 3. From TWRP, format `userdata` as ext4 with the label `willow-emmc` and unpack `rootfs.tar` onto it.
 4. Put your network into `/etc/wpa_supplicant/wpa_supplicant-wlan0.conf` (there is an example next to it).
@@ -143,7 +161,7 @@ Sensors also need `hexagonrpcd` from [hexagonrpc](https://github.com/linux-msm/h
 
 - **[Huabin1010, ginkgo-mainline-linux](https://github.com/Huabin1010/ginkgo-mainline-linux)** (GPL-2.0): Linux on the twin Redmi Note 8. Our first attempts started from its image. The base of the kernel configuration, the cause of the black screen and its fix, and one backlight setting come from that work.
 - **Barnabas Czeman** and **Gabriel Gonzales**: the Redmi Note 8 and 8T device trees in mainline Linux, which ours builds on.
-- **Vladimir Zapolskiy (Linaro)**: the S5KJN1 sensor driver that the three camera drivers are derived from.
+- **Vladimir Zapolskiy (Linaro)**: the S5KJN1 sensor driver that three of the camera drivers are derived from.
 - **Xiaomi**: the `ginkgo-q-oss` kernel sources (GPL), which show how to drive touch, charging, display bias and backlight.
 - **linux-msm** and the Linux authors: everything else.
 

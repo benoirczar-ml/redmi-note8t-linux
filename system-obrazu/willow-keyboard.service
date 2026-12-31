@@ -1,0 +1,12 @@
+[Unit]
+Description=On-screen keyboard for the text console
+ConditionPathExists=/dev/tty1
+Before=getty@tty1.service
+
+[Service]
+ExecStart=/usr/local/bin/willow-keyboard
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

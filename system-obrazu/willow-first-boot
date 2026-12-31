@@ -1,0 +1,19 @@
+#!/bin/bash
+# First start of the ready-made image: grow the file system, make this phone's own identity,
+# copy the closed files from its own partitions (read-only), restart once.
+Z=/var/lib/willow; mkdir -p $Z; L=$Z/first-boot.log; exec >>$L 2>&1
+say() { echo "$(date -Is) $*"; echo "willow-first-boot: $*" > /dev/kmsg; }
+if [ ! -e $Z/resized ]; then
+  D=$(findmnt -no SOURCE /); resize2fs "$D" && touch $Z/resized && say "file system: $(df -h --output=size / | tail -1 | tr -d ' ')"
+fi
+if [ ! -e $Z/mac ]; then
+  # the WiFi driver has no address of its own; one random, fixed address per phone
+  M=$(od -An -N5 -tx1 /dev/urandom | awk '{print "02:"$1":"$2":"$3":"$4":"$5}')
+  sed -i "s/^#MACAddress=.*/MACAddress=$M/" /etc/systemd/network/10-wifi.link && echo "$M" > $Z/mac
+fi
+say "copying closed files from this phone"
+if /usr/local/sbin/willow-firmware; then
+  touch $Z/firmware-done; sync; say "done, restarting"; systemctl reboot
+else
+  say "FAILED, see $L; WiFi and sound will not work until 'willow-firmware' succeeds"; exit 1
+fi

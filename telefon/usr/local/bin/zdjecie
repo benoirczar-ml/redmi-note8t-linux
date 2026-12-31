@@ -8,10 +8,10 @@ from PIL import Image, ImageFilter
 
 # wzor koloru, szerokosc, wysokosc, jednostka wzmocnienia, najw. sensowne wzmocnienie, silniczek, korekta winiety
 APARATY = {
-    'glowny':  dict(w=4000, h=3000, g1=1,  gmax=16,   vcm='1-000c', win=.35),
+    'glowny':  dict(w=4000, h=3000, g1=1,  gmax=16,   vcm='000c', win=.35),
     'przod':   dict(w=4224, h=3136, g1=1,  gmax=15,   vcm=None, win=.5),
     'szeroki': dict(w=3264, h=2448, g1=1,  gmax=16,   vcm=None, win=.7),
-    'makro':   dict(w=1600, h=1200, g1=16, gmax=0xf8, vcm='2-000c', win=.4),
+    'makro':   dict(w=1600, h=1200, g1=16, gmax=0xf8, vcm='000c', win=.4),
     'glebia':  dict(w=1600, h=1200, g1=16, gmax=0xf8, vcm=None, win=.4),
 }
 CZARNY = 64.0
@@ -152,6 +152,10 @@ def main():
     k = subprocess.run(['kam-start', o.aparat], capture_output=True, text=True)
     m = re.search(r' S([A-Z]{4})10_1X10/\S+ \S+ (/dev/v4l-subdev\d+) BytesperLine:(\d+)', k.stdout)
     if not m: sys.exit('kam-start: ' + k.stdout + k.stderr)
+    if 'ov8856' in k.stdout:                                # druga z matryc szerokiego aparatu
+        w, h = 3280, 2464; A = dict(A, w=w, h=h, g1=128, gmax=2047)
+    if 'gc2375h' in k.stdout: A = dict(A, g1=64, gmax=1024)
+    if A['vcm']: A = dict(A, vcm=re.search(r' (\d+)-00', ' ' + k.stdout)[1] + '-' + A['vcm'])   # silniczek na tej samej magistrali co matryca
     wzor, krok = m[1], int(m[3]); S = Sub(m[2]); vcm = None
     vb = S.zakres(VBL); vb0 = vb[3]; dlug = min(vb[1], int((h + vb0) * 3) - h)      # najdluzej 3x dluzsza klatka
     S.set(VBL, vb0); e0 = S.zakres(EXP)[1]

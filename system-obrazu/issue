@@ -1,0 +1,12 @@
+
+  Linux on the Redmi Note 8T
+
+  Log in here with the on-screen keyboard,
+  or from a computer over the USB cable:
+
+       ssh root@192.168.7.2
+
+  login: root   first password: willow
+
+  WiFi address: \4{wlan0}
+
