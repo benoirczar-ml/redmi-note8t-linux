@@ -1,8 +1,10 @@
-From 0a0a845469796ccafad3e1c4916f0703bd27c476 Mon Sep 17 00:00:00 2001
+From eb7af542318264b85f2bb77a8a97734164cfc1f2 Mon Sep 17 00:00:00 2001
 From: benoirczar-ml <266089682+benoirczar-ml@users.noreply.github.com>
 Date: Mon, 28 Dec 2026 02:21:32 +0100
-Subject: [PATCH 22/31] Input: sterownik dotyku NT36672A przez SPI
+Subject: [PATCH 22/31] Input: add Novatek NT36672A SPI touchscreen driver
 
+The controller has no flash memory, the driver loads its firmware on
+every start.
 ---
  drivers/input/touchscreen/Kconfig        |   7 +
  drivers/input/touchscreen/Makefile       |   1 +

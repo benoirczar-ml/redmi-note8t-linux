@@ -1,9 +1,11 @@
-From e99e77c8d9c33a7646f1abe1ee4a98f15db416b6 Mon Sep 17 00:00:00 2001
+From 7574f46ad6f206907664e5f485c536d27a52a354 Mon Sep 17 00:00:00 2001
 From: benoirczar-ml <266089682+benoirczar-ml@users.noreply.github.com>
 Date: Mon, 28 Dec 2026 01:37:59 +0100
-Subject: [PATCH 21/31] ASoC: codecs: wcd937x-sdw: nie pisz poza tablice
- kanalow
+Subject: [PATCH 21/31] ASoC: codecs: wcd937x-sdw: do not write past the
+ channel tables
 
+The device tree may list more channels than the local array and the
+channel tables can hold. Limit both the read and the following loop.
 ---
  sound/soc/codecs/wcd937x-sdw.c | 21 +++++++++++++++------
  1 file changed, 15 insertions(+), 6 deletions(-)

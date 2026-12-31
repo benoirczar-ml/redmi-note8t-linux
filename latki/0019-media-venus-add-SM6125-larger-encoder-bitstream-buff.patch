@@ -1,9 +1,12 @@
-From 8e55da8f66cdd43659400ef17afd1a3a77281065 Mon Sep 17 00:00:00 2001
+From 80753a4381d2095e63b2a4ef46c04926c4b2c555 Mon Sep 17 00:00:00 2001
 From: benoirczar-ml <266089682+benoirczar-ml@users.noreply.github.com>
 Date: Mon, 28 Dec 2026 00:51:51 +0100
-Subject: [PATCH 19/31] media: venus: SM6125 (AR50, HFI 4xx), wiekszy bufor
- strumienia dla kodera
+Subject: [PATCH 19/31] media: venus: add SM6125, larger encoder bitstream
+ buffer
 
+SM6125 has an AR50 core with the HFI 4xx interface. Its encoder firmware
+rejects bitstream buffers that are not larger than width * height, so
+double the size used for encoded frames from 1280x720 up.
 ---
  drivers/media/platform/qcom/venus/core.c    | 40 +++++++++++++++++++++
  drivers/media/platform/qcom/venus/core.h    |  2 +-

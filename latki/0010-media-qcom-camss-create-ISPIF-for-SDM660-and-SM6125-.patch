@@ -1,9 +1,11 @@
-From 65c981ff936d934abb2eb4e18d77848b6a8af98d Mon Sep 17 00:00:00 2001
+From 56b106834ae8b7cc8be9c90706e66128233e0b84 Mon Sep 17 00:00:00 2001
 From: benoirczar-ml <266089682+benoirczar-ml@users.noreply.github.com>
 Date: Sun, 27 Dec 2026 22:25:53 +0100
-Subject: [PATCH 10/31] media: qcom: camss: utworz ISPIF takze dla
- SDM660/SM6125
+Subject: [PATCH 10/31] media: qcom: camss: create ISPIF for SDM660 and SM6125
+ too
 
+camss_probe() skipped the ISPIF allocation for the CAMSS_660 version,
+although that hardware has one.
 ---
  drivers/media/platform/qcom/camss/camss.c | 3 ++-
  1 file changed, 2 insertions(+), 1 deletion(-)

@@ -1,4 +1,4 @@
-From beea1b7e93b32e16a27b8d650e128a59fb1e56db Mon Sep 17 00:00:00 2001
+From ad93aece892ced894080c53ead77702fa44a0e4f Mon Sep 17 00:00:00 2001
 From: benoirczar-ml <266089682+benoirczar-ml@users.noreply.github.com>
 Date: Mon, 28 Dec 2026 18:11:13 +0100
 Subject: [PATCH 26/31] power: supply: pmi632: add charge control thresholds

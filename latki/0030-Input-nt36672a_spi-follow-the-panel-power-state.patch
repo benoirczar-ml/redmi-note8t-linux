@@ -1,4 +1,4 @@
-From 4f57b12707787c6d1316ed06aba390f9835b1758 Mon Sep 17 00:00:00 2001
+From 1a656460764a4e55fa6c49c474ad08e4bf340e67 Mon Sep 17 00:00:00 2001
 From: benoirczar-ml <266089682+benoirczar-ml@users.noreply.github.com>
 Date: Mon, 28 Dec 2026 18:21:51 +0100
 Subject: [PATCH 30/31] Input: nt36672a_spi: follow the panel power state

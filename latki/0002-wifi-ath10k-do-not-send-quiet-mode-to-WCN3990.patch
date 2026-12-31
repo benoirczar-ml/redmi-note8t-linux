@@ -1,9 +1,10 @@
-From 891a6038007c7d156e0370bd71d11fad0dfe66c6 Mon Sep 17 00:00:00 2001
+From e31c3ad213331e5291535c4e16e19f5dcbaffc73 Mon Sep 17 00:00:00 2001
 From: benoirczar-ml <266089682+benoirczar-ml@users.noreply.github.com>
 Date: Sun, 27 Dec 2026 18:09:57 +0100
-Subject: [PATCH 02/31] wifi: ath10k: WCN3990: nie wysylaj quiet mode
- (WLAN.HL.3.x pada)
+Subject: [PATCH 02/31] wifi: ath10k: do not send quiet mode to WCN3990
 
+WLAN.HL.3.x firmware advertises thermal throttling support but crashes
+when it gets the quiet mode command. Skip it on this chip.
 ---
  drivers/net/wireless/ath/ath10k/thermal.c | 4 ++++
  1 file changed, 4 insertions(+)

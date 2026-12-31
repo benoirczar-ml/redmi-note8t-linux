@@ -1,8 +1,11 @@
-From 25a87ec0e78645d4aacd0feddfe2e600b8dac628 Mon Sep 17 00:00:00 2001
+From e5b235c2f991488ef830422903ef96acc0274037 Mon Sep 17 00:00:00 2001
 From: benoirczar-ml <266089682+benoirczar-ml@users.noreply.github.com>
 Date: Sun, 27 Dec 2026 18:37:13 +0100
-Subject: [PATCH 05/31] power: supply: sterownik baterii i ladowania PMI632
+Subject: [PATCH 05/31] power: supply: add Qualcomm PMI632 battery and charger
+ driver
 
+Charging itself runs in the PMIC. The driver reports the battery and USB
+state and lets userspace lower the charge current and voltage.
 ---
  drivers/power/supply/Kconfig               |   7 +
  drivers/power/supply/Makefile              |   1 +

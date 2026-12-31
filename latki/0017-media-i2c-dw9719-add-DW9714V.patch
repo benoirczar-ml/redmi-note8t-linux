@@ -1,9 +1,9 @@
-From 67071dbac168e96b495ecd04de40e2439162d88e Mon Sep 17 00:00:00 2001
+From e12a34c41297183e657f5f1366f88e9f7fe8b9f0 Mon Sep 17 00:00:00 2001
 From: benoirczar-ml <266089682+benoirczar-ml@users.noreply.github.com>
 Date: Sun, 27 Dec 2026 23:14:56 +0100
-Subject: [PATCH 17/31] media: i2c: dw9719: wariant DW9714V (makro w Redmi Note
- 8T)
+Subject: [PATCH 17/31] media: i2c: dw9719: add DW9714V
 
+Focus motor of the macro camera in the Redmi Note 8T.
 ---
  drivers/media/i2c/dw9719.c | 21 +++++++++++++++++++++
  1 file changed, 21 insertions(+)

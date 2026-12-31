@@ -1,9 +1,12 @@
-From 232a2ded8dfc9b75b3817439d4a82773f445fe09 Mon Sep 17 00:00:00 2001
+From 4b99ca5476858335087cfa923aa5aea77e80d4b6 Mon Sep 17 00:00:00 2001
 From: benoirczar-ml <266089682+benoirczar-ml@users.noreply.github.com>
 Date: Sun, 27 Dec 2026 22:25:53 +0100
-Subject: [PATCH 11/31] media: qcom: camss: nie kasuj wskaznika zasilania VFE
- przy zagniezdzonym wylaczeniu
+Subject: [PATCH 11/31] media: qcom: camss: keep the VFE genpd link on nested
+ power off
 
+The link is reference counted and the ISPIF reset nests on/off calls
+inside an active VFE session. Clearing the pointer on the inner power off
+broke the outer session.
 ---
  drivers/media/platform/qcom/camss/camss-vfe.c | 4 +++-
  1 file changed, 3 insertions(+), 1 deletion(-)

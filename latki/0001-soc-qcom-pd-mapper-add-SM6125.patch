@@ -1,8 +1,9 @@
-From 3654ee7d5aa68f26578829c0d11c741f6ca952d9 Mon Sep 17 00:00:00 2001
+From d5bd6bdd3e9a52ccb2bd7461dfa597af6eaecd0d Mon Sep 17 00:00:00 2001
 From: benoirczar-ml <266089682+benoirczar-ml@users.noreply.github.com>
 Date: Sun, 27 Dec 2026 17:47:49 +0100
-Subject: [PATCH 01/31] soc: qcom: pd-mapper: SM6125 jak SM6115
+Subject: [PATCH 01/31] soc: qcom: pd-mapper: add SM6125
 
+SM6125 has the same protection domains as SM6115, reuse its table.
 ---
  drivers/soc/qcom/qcom_pd_mapper.c | 1 +
  1 file changed, 1 insertion(+)

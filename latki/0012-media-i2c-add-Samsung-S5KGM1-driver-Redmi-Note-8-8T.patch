@@ -1,4 +1,4 @@
-From 21a912adb6e5eba0e0d17006f407613267368b08 Mon Sep 17 00:00:00 2001
+From d4f52b0335c306ea140ceb6c116041035a70475b Mon Sep 17 00:00:00 2001
 From: benoirczar-ml <266089682+benoirczar-ml@users.noreply.github.com>
 Date: Mon, 28 Dec 2026 19:30:32 +0100
 Subject: [PATCH 12/31] media: i2c: add Samsung S5KGM1 driver (Redmi Note 8/8T)

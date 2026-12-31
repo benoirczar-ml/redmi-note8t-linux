@@ -1,8 +1,10 @@
-From 973e6ab5770d6bcabbab3f271bb40347a71b401b Mon Sep 17 00:00:00 2001
+From 13c4d3b6c4d02d80b1804f59a4d27328821e6ff7 Mon Sep 17 00:00:00 2001
 From: benoirczar-ml <266089682+benoirczar-ml@users.noreply.github.com>
 Date: Sun, 27 Dec 2026 20:53:36 +0100
-Subject: [PATCH 09/31] net: ipa: SM6125 (IPA 4.2 bez interconnect)
+Subject: [PATCH 09/31] net: ipa: add SM6125
 
+Same IPA v4.2 as already supported, but there is no interconnect provider
+for this SoC. The RPM firmware keeps the buses at their default rates.
 ---
  drivers/net/ipa/data/ipa_data-v4.2.c | 20 ++++++++++++++++++++
  drivers/net/ipa/ipa_data.h           |  1 +

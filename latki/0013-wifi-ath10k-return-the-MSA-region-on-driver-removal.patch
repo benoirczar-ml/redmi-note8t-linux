@@ -1,9 +1,11 @@
-From 852d0e94e9611268f00f487ebed546dc3106db47 Mon Sep 17 00:00:00 2001
+From e38cef09d9ee5c6b2f67abc8b9818a3e8530b3e1 Mon Sep 17 00:00:00 2001
 From: benoirczar-ml <266089682+benoirczar-ml@users.noreply.github.com>
 Date: Sun, 27 Dec 2026 22:56:24 +0100
-Subject: [PATCH 13/31] wifi: ath10k: oddaj pamiec MSA przy zdejmowaniu
- sterownika
+Subject: [PATCH 13/31] wifi: ath10k: return the MSA region on driver removal
 
+The WLFW service may still be up, or the modem may have crashed and not
+restarted yet, so no server exit event has returned the region. Take it
+back on deinit, otherwise the next probe cannot assign it.
 ---
  drivers/net/wireless/ath/ath10k/qmi.c | 14 +++++++++++++-
  drivers/net/wireless/ath/ath10k/qmi.h |  1 +

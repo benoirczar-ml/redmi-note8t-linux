@@ -1,9 +1,16 @@
-From 230364cf573b035326562da5a47ec6663f710afb Mon Sep 17 00:00:00 2001
+From 18d207a7507f6ed8e314fee2fd81f3624f184dda Mon Sep 17 00:00:00 2001
 From: benoirczar-ml <266089682+benoirczar-ml@users.noreply.github.com>
 Date: Sun, 27 Dec 2026 19:05:01 +0100
-Subject: [PATCH 06/31] power: supply: pmi632: wybor pradu wejscia,
- temperatura, wznawianie, bez QC
+Subject: [PATCH 06/31] power: supply: pmi632: input current, temperature
+ derating, no QC
 
+Pick the input current limit for the detected source (500 mA from a USB
+port, up to 1500 mA from a charger), derate the charge current by the
+battery temperature, restart the input when it stalls and power off when
+the battery is empty.
+
+High voltage negotiation stays off: nothing here guards the D+/D- levels
+it relies on, and a QC adapter was seen drifting down to 4.4 V.
 ---
  drivers/power/supply/qcom_pmi632_battery.c | 204 +++++++++++++++++++--
  1 file changed, 191 insertions(+), 13 deletions(-)

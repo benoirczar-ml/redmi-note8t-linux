@@ -1,9 +1,13 @@
-From 40fa4e90ee56b63c82b5f69b77c135d2e41c2bc1 Mon Sep 17 00:00:00 2001
+From c8a3f9f104fd0ac6b5604055c88832271fac99f0 Mon Sep 17 00:00:00 2001
 From: benoirczar-ml <266089682+benoirczar-ml@users.noreply.github.com>
 Date: Sun, 27 Dec 2026 20:04:31 +0100
-Subject: [PATCH 08/31] input: pm8xxx-vibrator: poprawne przesuniecie starszego
- bajtu napiecia (PMI632)
+Subject: [PATCH 08/31] Input: pm8xxx-vibrator: fix shift of the high drive
+ voltage bits
 
+The second drive register holds the upper bits of the level, so the value
+has to be shifted right, not left.
+
+Vibration itself has not been confirmed on the test phone.
 ---
  drivers/input/misc/pm8xxx-vibrator.c | 2 +-
  1 file changed, 1 insertion(+), 1 deletion(-)

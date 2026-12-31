@@ -1,9 +1,12 @@
-From b28a135d312f85c33099adc8675375e85772366b Mon Sep 17 00:00:00 2001
+From b9d436bedbade6eafa3c08d56206b2707ceb028a Mon Sep 17 00:00:00 2001
 From: benoirczar-ml <266089682+benoirczar-ml@users.noreply.github.com>
 Date: Sun, 27 Dec 2026 18:24:15 +0100
-Subject: [PATCH 03/31] wifi: ath10k: WCN3990: start vdev stacji dopiero po
- utworzeniu peera
+Subject: [PATCH 03/31] wifi: ath10k: WCN3990: start station vdev after peer
+ creation
 
+WLAN.HL.3.x firmware refuses to start a station vdev until the BSS peer
+exists. Delay the start from channel context assignment until the peer
+has been created.
 ---
  drivers/net/wireless/ath/ath10k/core.h |  1 +
  drivers/net/wireless/ath/ath10k/mac.c  | 66 ++++++++++++++++++++++++++

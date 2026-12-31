@@ -1,4 +1,4 @@
-From 5e9b4a3d5a0e744c85935e35c033c56f4f9f0451 Mon Sep 17 00:00:00 2001
+From a4341d2ebc29b474190f5186b3e9fa4ddc1f1713 Mon Sep 17 00:00:00 2001
 From: benoirczar-ml <266089682+benoirczar-ml@users.noreply.github.com>
 Date: Mon, 28 Dec 2026 02:54:05 +0100
 Subject: [PATCH 23/31] ASoC: qcom: q6afe: add Maxim DSM speaker protection

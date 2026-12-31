@@ -1,8 +1,9 @@
-From d5f089f8519ff4cacaaaa9c5ce302d58033b01fa Mon Sep 17 00:00:00 2001
+From d545b4b1aa986c88a57f968a211665e01a83687c Mon Sep 17 00:00:00 2001
 From: benoirczar-ml <266089682+benoirczar-ml@users.noreply.github.com>
 Date: Sun, 27 Dec 2026 18:37:13 +0100
-Subject: [PATCH 04/31] iio: adc: qcom-spmi-adc5: kanal bat_therm
+Subject: [PATCH 04/31] iio: adc: qcom-spmi-adc5: add bat_therm channel
 
+Battery thermistor with a 100k pull-up, used by the PMI632 battery driver.
 ---
  drivers/iio/adc/qcom-spmi-adc5.c | 2 ++
  1 file changed, 2 insertions(+)

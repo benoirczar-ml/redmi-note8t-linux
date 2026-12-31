@@ -1,8 +1,9 @@
-From 194a09a25e8c432ae7d4077aecacecf95b2a9026 Mon Sep 17 00:00:00 2001
+From 55505046a2b5feaad69c732cade25dcb30bb04de Mon Sep 17 00:00:00 2001
 From: benoirczar-ml <266089682+benoirczar-ml@users.noreply.github.com>
 Date: Sun, 27 Dec 2026 23:03:37 +0100
-Subject: [PATCH 15/31] media: i2c: ov02a10: nieobowiazkowy pin reset
+Subject: [PATCH 15/31] media: i2c: ov02a10: make the reset GPIO optional
 
+Not every board gives each sensor its own reset line.
 ---
  drivers/media/i2c/ov02a10.c | 2 +-
  1 file changed, 1 insertion(+), 1 deletion(-)

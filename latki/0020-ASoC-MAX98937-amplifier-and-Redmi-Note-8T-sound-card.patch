@@ -1,8 +1,15 @@
-From 206168340f0260d2ce2eaa7082cc2c53bb126c4a Mon Sep 17 00:00:00 2001
+From 25fa42a7862979d0e4d0ac0001da643a196f3b54 Mon Sep 17 00:00:00 2001
 From: benoirczar-ml <266089682+benoirczar-ml@users.noreply.github.com>
 Date: Mon, 28 Dec 2026 01:21:28 +0100
-Subject: [PATCH 20/31] dzwiek: ADSP SM6125, wzmacniacz MAX98937, karta willow
+Subject: [PATCH 20/31] ASoC: MAX98937 amplifier and Redmi Note 8T sound card,
+ SM6125 ADSP
 
+Add the SM6125 ADSP to the PAS remoteproc driver, a driver for the
+MAX98937 speaker amplifier and the sound card match for the phone.
+
+The register layout and the start-up values of the amplifier come from
+the behaviour of the vendor kernel module. Gain and boost voltage are kept
+well below the vendor values, because there is no speaker protection yet.
 ---
  drivers/remoteproc/qcom_q6v5_pas.c |  16 ++
  sound/soc/codecs/Kconfig           |   7 +

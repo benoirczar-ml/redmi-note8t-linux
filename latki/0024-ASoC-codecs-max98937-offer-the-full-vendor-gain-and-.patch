@@ -1,4 +1,4 @@
-From 6a7e97d2f86f656ea40b1fd817d883383175ada6 Mon Sep 17 00:00:00 2001
+From 5cb0e861839f9c605eae65541d925bad2e20ae6a Mon Sep 17 00:00:00 2001
 From: benoirczar-ml <266089682+benoirczar-ml@users.noreply.github.com>
 Date: Mon, 28 Dec 2026 17:09:39 +0100
 Subject: [PATCH 24/31] ASoC: codecs: max98937: offer the full vendor gain and

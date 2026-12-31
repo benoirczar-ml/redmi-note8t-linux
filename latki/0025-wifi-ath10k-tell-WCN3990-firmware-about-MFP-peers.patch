@@ -1,4 +1,4 @@
-From 164fd9c8e73dce2bcc3d79cf6667ffa05d47fb4b Mon Sep 17 00:00:00 2001
+From fdc657a42e8b0b65d0956859d32f06856ad1dbf9 Mon Sep 17 00:00:00 2001
 From: benoirczar-ml <266089682+benoirczar-ml@users.noreply.github.com>
 Date: Mon, 28 Dec 2026 17:29:29 +0100
 Subject: [PATCH 25/31] wifi: ath10k: tell WCN3990 firmware about MFP peers
