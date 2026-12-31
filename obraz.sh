@@ -26,6 +26,7 @@ WantedBy=multi-user.target
 E
 mkdir -p "$D/etc/sysctl.d"; printf 'kernel.printk = 3 4 1 7\n' > "$D/etc/sysctl.d/90-willow.conf"
 echo 'LABEL=willow-emmc / ext4 noatime,errors=remount-ro 0 1' > "$D/etc/fstab"
+echo LANG=C.UTF-8 > "$D/etc/default/locale"
 echo willow > "$D/etc/hostname"; printf '127.0.0.1 localhost\n127.0.1.1 willow\n' > "$D/etc/hosts"
 # haslo dziala tylko po kablu USB i trzeba je zmienic przy pierwszym logowaniu; po WiFi tylko klucze
 cat > "$D/etc/ssh/sshd_config.d/willow.conf" <<E

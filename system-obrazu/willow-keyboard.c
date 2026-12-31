@@ -25,6 +25,7 @@
 
 #define CELL_H 132
 #define ROWS 6
+#define SMALL_FONT "/var/lib/willow/small-font"
 #define FOOT 48			/* rounded corners of the glass */
 #define KB_H (ROWS * CELL_H + FOOT)
 #define COL_BG 0x101216
@@ -33,12 +34,12 @@
 #define COL_ON 0x3a6ea5
 #define COL_TXT 0xf0f0f0
 
-enum { K_CHAR, K_SEQ, K_SHIFT, K_CTRL, K_ALT, K_SYM };
+enum { K_CHAR, K_SEQ, K_SHIFT, K_CTRL, K_ALT, K_SYM, K_FONT };
 struct key { int type; const char *lab, *a, *b; int w; };	/* a: plain, b: shifted */
 
 static const struct key top[] = {
-	{ K_SEQ, "Esc", "\033", 0, 3 }, { K_SEQ, "Tab", "\t", 0, 3 },
-	{ K_CTRL, "Ctrl", 0, 0, 3 }, { K_ALT, "Alt", 0, 0, 3 },
+	{ K_SEQ, "Esc", "\033", 0, 2 }, { K_SEQ, "Tab", "\t", 0, 3 },
+	{ K_CTRL, "Ctrl", 0, 0, 3 }, { K_ALT, "Alt", 0, 0, 2 }, { K_FONT, "Aa", 0, 0, 2 },
 	{ K_SEQ, "\033", "\033[D", 0, 2 }, { K_SEQ, "\031", "\033[B", 0, 2 },
 	{ K_SEQ, "\030", "\033[A", 0, 2 }, { K_SEQ, "\032", "\033[C", 0, 2 }, {0} };
 #define C(p, s) { K_CHAR, 0, p, s, 2 }
@@ -67,7 +68,7 @@ static uint8_t *fb;
 static struct fb_var_screeninfo var;
 static struct fb_fix_screeninfo fix;
 static uint8_t font[512 * 32 * 4];
-static int fw, fh, tty, kb_top, shift, ctrl, alt, sym;
+static int glyphs, font_w, fw, fh, tty, kb_top, shift, ctrl, alt, sym;
 static int down_r = -1, down_c = -1;
 static volatile sig_atomic_t quit;
 
@@ -217,36 +218,57 @@ static int console_ours(void)
 	       !ioctl(tty, KDGETMODE, &mode) && mode == KD_TEXT;
 }
 
-static void load_font(int enlarge)
+/* Reads the console font and brings it back to the 8x16 it was scaled from */
+static void load_font(void)
 {
+	static uint8_t raw[512 * 32 * 4];
 	struct console_font_op op = { .op = KD_FONT_OP_GET, .width = 32, .height = 32,
-				      .charcount = 512, .data = font };
+				      .charcount = 512, .data = raw };
+	int bw;
 
 	if (ioctl(tty, KDFONTOP, &op) < 0) {
 		perror("KDFONTOP");
 		exit(1);
 	}
-	fw = op.width;
-	fh = op.height;
-	if (enlarge && fw == 8 && fh == 16) {	/* 8x16 is unreadable at 400 dpi */
-		static uint8_t big[512 * 64];
-		for (unsigned g = 0; g < op.charcount; g++)
-			for (int j = 0; j < 32; j++) {
-				unsigned v = font[g * 32 + j / 2], o = 0;
-				for (int i = 0; i < 8; i++)
-					if (v & (0x80 >> i))
-						o |= 0xc000 >> (2 * i);
-				big[g * 64 + j * 2] = o >> 8;
-				big[g * 64 + j * 2 + 1] = o;
+	bw = (op.width + 7) / 8;
+	glyphs = op.charcount;
+	fw = 8;
+	fh = 16;
+	for (int g = 0; g < glyphs; g++)
+		for (int j = 0; j < fh; j++)
+			for (int i = 0; i < fw; i++) {
+				int x = (i * op.width + 7) / 8, y = (j * op.height + 15) / 16;
+				if (raw[(g * 32 + y) * bw + x / 8] & (0x80 >> (x % 8)))
+					font[g * 32 + j] |= 0x80 >> i;
 			}
-		op.op = KD_FONT_OP_SET;
-		op.flags = 0;
-		op.width = 16;
-		op.height = 32;
-		op.data = big;
-		if (ioctl(tty, KDFONTOP, &op) < 0)
-			perror("KDFONTOP set");
-	}
+}
+
+/* 8x16 is unreadable at 400 dpi: 16x32 for 67 columns, 12x24 for 90 */
+static void set_font(int w)
+{
+	static uint8_t big[512 * 64];
+	struct console_font_op op = { .op = KD_FONT_OP_SET, .width = w, .height = 2 * w,
+				      .charcount = glyphs, .data = big };
+
+	memset(big, 0, sizeof(big));
+	for (int g = 0; g < glyphs; g++)
+		for (int y = 0; y < 2 * w; y++)
+			for (int x = 0; x < w; x++)
+				if (font[g * 32 + y * 8 / w] & (0x80 >> (x * 8 / w)))
+					big[(g * 32 + y) * 2 + x / 8] |= 0x80 >> (x % 8);
+	if (ioctl(tty, KDFONTOP, &op) < 0)
+		perror("KDFONTOP set");
+	font_w = w;
+}
+
+/* The choice survives a restart */
+static void toggle_font(void)
+{
+	set_font(font_w == 16 ? 12 : 16);
+	if (font_w == 12)
+		close(open(SMALL_FONT, O_WRONLY | O_CREAT | O_CLOEXEC, 0644));
+	else
+		unlink(SMALL_FONT);
 }
 
 static int cell_h(void)
@@ -330,7 +352,8 @@ int main(void)
 	ioctl(t, EVIOCGABS(ABS_MT_POSITION_X), &ax);
 	ioctl(t, EVIOCGABS(ABS_MT_POSITION_Y), &ay);
 	kb_top = var.yres - KB_H;
-	load_font(1);
+	load_font();
+	set_font(access(SMALL_FONT, F_OK) ? 16 : 12);
 	signal(SIGTERM, on_sig);
 	signal(SIGINT, on_sig);
 	pf.fd = t;
@@ -405,6 +428,10 @@ int main(void)
 					alt = !alt;
 				else if (k->type == K_SYM)
 					sym = !sym;
+				else if (k->type == K_FONT) {
+					toggle_font();
+					set_rows(kb_top);
+				}
 				if (k->type >= K_SHIFT) {
 					down_r = down_c = held = -1;
 					draw_all();

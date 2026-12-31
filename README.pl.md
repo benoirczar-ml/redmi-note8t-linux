@@ -1,5 +1,7 @@
 # Linux na Redmi Note 8T (willow)
 
+<img src="zdjecia/btop.png" width="270" align="right" alt="btop na konsoli Redmi Note 8T, pod nim klawiatura na ekranie">
+
 Zwykły Linux 7.4 z kernel.org i Ubuntu 24.04 uruchamiane wprost z pamięci telefonu Xiaomi Redmi Note 8T. Bez Androida, bez jego jądra, bez kontenera.
 
 *English: [README.md](README.md)*
@@ -11,6 +13,8 @@ Zwykły Linux 7.4 z kernel.org i Ubuntu 24.04 uruchamiane wprost z pamięci tele
 W [Releases](https://github.com/benoirczar-ml/redmi-note8t-linux/releases) leży obraz do wgrania przez fastboot: Debian 13, to jądro i te narzędzia. Ma klawiaturę na ekranie i krótki kreator WiFi, strefy czasowej i limitu ładowania, więc po wgraniu komputer nie jest potrzebny. Najpierw przeczytaj [INSTALL.md](INSTALL.md) (po angielsku).
 
 To Debian, a nie Ubuntu, bo przerobionego Ubuntu nie wolno rozdawać bez umowy z Canonical.
+
+Klawisz `Aa` przełącza konsolę na mniejszą czcionkę, 90 znaków w linii, dla programów takich jak btop. Jest nowszy niż obraz v1.0.
 
 ## Co działa
 

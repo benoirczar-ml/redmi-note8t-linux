@@ -1,5 +1,7 @@
 # Linux on the Redmi Note 8T (willow)
 
+<img src="zdjecia/btop.png" width="270" align="right" alt="btop on the console of the Redmi Note 8T, with the on-screen keyboard">
+
 Plain Linux 7.4 from kernel.org and Ubuntu 24.04 running straight from the storage of a Xiaomi Redmi Note 8T. No Android, no vendor kernel, no container.
 
 *Polski: [README.pl.md](README.pl.md)*. Scripts and their comments are in Polish.
@@ -11,6 +13,8 @@ Plain Linux 7.4 from kernel.org and Ubuntu 24.04 running straight from the stora
 [Releases](https://github.com/benoirczar-ml/redmi-note8t-linux/releases) have an image to flash with fastboot: Debian 13, this kernel and these tools. It has an on-screen keyboard for the console and a short assistant for WiFi, time zone and the charge limit, so no computer is needed after flashing. Read [INSTALL.md](INSTALL.md) first.
 
 It is Debian and not Ubuntu, because a modified Ubuntu may not be redistributed without an agreement with Canonical.
+
+The `Aa` key of the console keyboard switches to a smaller font with 90 columns, for programs like btop. It is newer than image v1.0.
 
 ## What works
 
